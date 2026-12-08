@@ -1,0 +1,37 @@
+{
+  "id": "postarr",
+  "name": "Postarr",
+  "version": "0.1.0",
+  "author": "ArChAnG3LsFuRy",
+  "description": "Pick better posters and backgrounds for your movies and shows, right inside HolyArrs.",
+  "long_description": "Postarr adds a page to HolyArrs where you can browse your library and choose the poster you like for each movie and show. Posters come from TMDB. The one you pick is saved into HolyArrs as that title's artwork. This is an early version: quality badges on posters, season posters and sending artwork to Plex are being added next.",
+  "how_it_works": [
+    "Install the plugin and open its settings.",
+    "Paste your free TMDB API key (themoviedb.org, Settings, API).",
+    "Start the plugin, then open the Postarr page from the menu.",
+    "Select a title, pick a poster, and it is saved to HolyArrs."
+  ],
+  "whats_new": "First test version.",
+  "category": "Artwork",
+  "developers": ["ArChAnG3LsFuRy"],
+  "licence": "MIT",
+  "repo": "https://github.com/ArChAnG3LsFuRy/postarr-holyarrs",
+  "support_email": "ArChAnG3LsFuRy@users.noreply.github.com",
+  "support_url": "https://github.com/ArChAnG3LsFuRy/postarr-holyarrs/issues",
+  "icon_file": "icon.svg",
+  "min_app_version": "1.3.1",
+  "access": {
+    "hosts": ["api.themoviedb.org", "image.tmdb.org", "webservice.fanart.tv", "assets.fanart.tv", "api4.thetvdb.com", "artworks.thetvdb.com"],
+    "folders": [],
+    "actions": ["library.read", "library.extras.read", "library.artwork.set", "pages.add", "alerts.events.subscribe"]
+  },
+  "settings": [
+    { "key": "tmdb_api_key", "label": "TMDB API key", "type": "secret", "help": "Free from themoviedb.org: Settings, API. The short v3 key or the long v4 token both work." },
+    { "key": "fanart_api_key", "label": "FanArt.tv API key", "type": "secret", "help": "Optional. Adds FanArt.tv's posters, backgrounds and season posters to the choices." },
+    { "key": "tvdb_api_key", "label": "TheTVDB API key", "type": "secret", "help": "Optional. Adds TheTVDB's show and season posters to the choices." },
+    { "key": "language", "label": "Poster language", "type": "text", "default": "en", "help": "Two-letter code. Posters in this language are listed first." },
+    { "key": "scan_minutes", "label": "Check the library every (minutes)", "type": "number", "default": 30, "help": "With automatic mode on, how often every title is checked for a new file, poster or badge. 5 or more." },
+    { "key": "plex_url", "label": "Plex address", "type": "text", "help": "Optional. Like http://plex:32400. Also add it under Also allow your own server." },
+    { "key": "plex_token", "label": "Plex token", "type": "secret", "help": "Optional. Your X-Plex-Token. With both set, posters are sent to Plex too." }
+  ]
+}

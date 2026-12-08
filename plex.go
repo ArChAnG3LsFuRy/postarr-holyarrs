@@ -1,0 +1,504 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// plex sends finished artwork to a Plex server. HolyArrs keeps its own
+// pictures and does not pass them on, and a plugin can't use HolyArrs' own
+// Plex sign-in, so the owner gives this plugin the server's address and a token.
+type plex struct {
+	base  string
+	token string
+	bad   string // why the address can't work, in words; empty when it can
+	c     *http.Client
+
+	mu      sync.Mutex
+	index   map[string]string // "movie:tmdb:123" or "show:imdb:tt1" -> ratingKey
+	back    map[string]int64  // a movie's ratingKey -> its TMDB id
+	secs    []string          // the movie and show libraries
+	colls   []collection      // the collections, kept for a few minutes
+	collAt  time.Time
+	read    time.Time
+	status  string // the last problem, in words; empty when all is well
+	reading bool   // a new list is being read behind the scenes
+}
+
+func newPlex(base, token string) *plex {
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	if base != "" && !strings.Contains(base, "://") {
+		base = "http://" + base
+	}
+	p := &plex{base: base, token: strings.TrimSpace(token), c: &http.Client{Timeout: 60 * time.Second}}
+	// HolyArrs lets a plugin reach names only, never an address written as numbers.
+	if u, err := url.Parse(base); err == nil && net.ParseIP(u.Hostname()) != nil {
+		p.bad = "the Plex address is written as numbers (" + u.Hostname() + "), and HolyArrs only lets a plugin reach a name. Use the server's name instead, like http://plex:32400, and add the same name and port under Also allow your own server"
+	}
+	return p
+}
+
+func (p *plex) on() bool { return p != nil && p.base != "" && p.token != "" }
+
+func (p *plex) do(ctx context.Context, method, path string, body []byte, ctype string, out any) error {
+	if p.bad != "" {
+		return errors.New(p.bad)
+	}
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, p.base+path, rd)
+	if err != nil {
+		return errors.New("the Plex address is not a web address")
+	}
+	// The token goes in a header, never in the address, so it can't end up in a log.
+	req.Header.Set("X-Plex-Token", p.token)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-Plex-Client-Identifier", "postarr-holyarrs")
+	req.Header.Set("X-Plex-Product", "Postarr for HolyArrs")
+	if ctype != "" {
+		req.Header.Set("Content-Type", ctype)
+	}
+	resp, err := p.c.Do(req)
+	if err != nil {
+		return errors.New("could not reach Plex; check its address, and that HolyArrs lets this plugin reach it (Plugins, Postarr, Also allow your own server)")
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		return errors.New("Plex did not accept the token")
+	case resp.StatusCode == http.StatusForbidden:
+		return errors.New("the call to Plex was refused; add the Plex name and port under Also allow your own server (Plugins, Postarr), or check the token is the server owner's")
+	case resp.StatusCode < 200 || resp.StatusCode > 299:
+		return fmt.Errorf("Plex answered %d", resp.StatusCode)
+	}
+	if out != nil {
+		if err := json.Unmarshal(raw, out); err != nil {
+			// What went wrong, without any of the answer's own text.
+			first := byte('?')
+			if len(raw) > 0 {
+				first = raw[0]
+			}
+			log.Printf("Plex %s: answer of %d bytes (%s, starts %q) not understood: %v", path, len(raw), resp.Header.Get("Content-Type"), first, err)
+			return errors.New("could not read Plex's answer")
+		}
+	}
+	return nil
+}
+
+type plexItem struct {
+	RatingKey string
+	Type      string
+	Title     string
+	Count     int // how many things a collection holds
+	Index     *int
+	IDs       []string // "tmdb://603", "imdb://tt0133093"
+}
+
+// UnmarshalJSON reads an item by its exact key names. Plex sends both "guid"
+// (one string) and "Guid" (a list), which Go would otherwise take for the same field.
+func (m *plexItem) UnmarshalJSON(b []byte) error {
+	var f map[string]json.RawMessage
+	if err := json.Unmarshal(b, &f); err != nil {
+		return err
+	}
+	_ = json.Unmarshal(f["ratingKey"], &m.RatingKey)
+	_ = json.Unmarshal(f["type"], &m.Type)
+	_ = json.Unmarshal(f["title"], &m.Title)
+	// Plex writes this number sometimes bare and sometimes in quotes.
+	if json.Unmarshal(f["childCount"], &m.Count) != nil {
+		var s string
+		if json.Unmarshal(f["childCount"], &s) == nil {
+			m.Count, _ = strconv.Atoi(s)
+		}
+	}
+	var n int
+	if json.Unmarshal(f["index"], &n) == nil && f["index"] != nil {
+		m.Index = &n
+	}
+	var list []struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(f["Guid"], &list)
+	for _, g := range list {
+		m.IDs = append(m.IDs, g.ID)
+	}
+	// Older matches keep the id in the single string:
+	// "com.plexapp.agents.imdb://tt0133093?lang=en", "...themoviedb://603?lang=en".
+	var old string
+	if json.Unmarshal(f["guid"], &old) == nil {
+		if agent, rest, ok := strings.Cut(old, "://"); ok {
+			id, _, _ := strings.Cut(rest, "?")
+			switch {
+			case strings.HasSuffix(agent, ".imdb"):
+				m.IDs = append(m.IDs, "imdb://"+id)
+			case strings.HasSuffix(agent, ".themoviedb"):
+				m.IDs = append(m.IDs, "tmdb://"+id)
+			}
+		}
+	}
+	return nil
+}
+
+type plexList struct {
+	MediaContainer struct {
+		Directory []struct {
+			Key  string `json:"key"`
+			Type string `json:"type"`
+		} `json:"Directory"`
+		Metadata []plexItem `json:"Metadata"`
+	} `json:"MediaContainer"`
+}
+
+// load reads every movie and show in Plex with the ids it knows them by.
+// It is kept for a quarter of an hour.
+func (p *plex) load(ctx context.Context, force bool) error {
+	p.mu.Lock()
+	fresh := p.index != nil && time.Since(p.read) < 15*time.Minute
+	p.mu.Unlock()
+	if fresh && !force {
+		return nil
+	}
+	var secs plexList
+	if err := p.do(ctx, http.MethodGet, "/library/sections", nil, "", &secs); err != nil {
+		p.note(err)
+		return err
+	}
+	idx := map[string]string{}
+	back := map[string]int64{}
+	var keys []string
+	for _, d := range secs.MediaContainer.Directory {
+		if d.Type != "movie" && d.Type != "show" {
+			continue
+		}
+		keys = append(keys, d.Key)
+		var all plexList
+		if err := p.do(ctx, http.MethodGet, "/library/sections/"+url.PathEscape(d.Key)+"/all?includeGuids=1", nil, "", &all); err != nil {
+			p.note(err)
+			return err
+		}
+		for _, m := range all.MediaContainer.Metadata {
+			for _, g := range m.IDs {
+				if src, id, ok := strings.Cut(g, "://"); ok && (src == "tmdb" || src == "imdb") {
+					idx[d.Type+":"+src+":"+id] = m.RatingKey
+					if n, err := strconv.ParseInt(id, 10, 64); err == nil && src == "tmdb" && d.Type == "movie" {
+						back[m.RatingKey] = n
+					}
+				}
+			}
+		}
+	}
+	p.mu.Lock()
+	p.index, p.read, p.status = idx, time.Now(), ""
+	p.back, p.secs = back, keys
+	p.mu.Unlock()
+	return nil
+}
+
+// ready makes sure there is a list of Plex's titles to look in. Reading the
+// whole of a big Plex library takes longer than a page may, so once there is
+// a list an old one is used as it is and a new one is read behind the scenes.
+func (p *plex) ready(ctx context.Context) error {
+	p.mu.Lock()
+	have := p.index != nil
+	stale := time.Since(p.read) >= 15*time.Minute
+	start := have && stale && !p.reading
+	if start {
+		p.reading = true
+	}
+	p.mu.Unlock()
+	if !have {
+		return p.load(ctx, false)
+	}
+	if start {
+		go func() {
+			c, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			_ = p.load(c, true)
+			p.mu.Lock()
+			p.reading = false
+			p.mu.Unlock()
+		}()
+	}
+	return nil
+}
+
+func (p *plex) note(err error) {
+	p.mu.Lock()
+	p.status = err.Error()
+	p.mu.Unlock()
+}
+
+// state is for the page: how many titles Plex has, or what is wrong.
+func (p *plex) state() (titles int, problem string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	seen := map[string]bool{}
+	for _, k := range p.index {
+		seen[k] = true
+	}
+	return len(seen), p.status
+}
+
+// find gives the Plex item for a HolyArrs title, or "" when Plex hasn't got it.
+func (p *plex) find(ctx context.Context, t title) (string, error) {
+	if err := p.ready(ctx); err != nil {
+		return "", err
+	}
+	kind := "movie"
+	if t.Kind != "movie" {
+		kind = "show"
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if t.TMDB > 0 {
+		if k := p.index[kind+":tmdb:"+strconv.FormatInt(t.TMDB, 10)]; k != "" {
+			return k, nil
+		}
+	}
+	if t.IMDb != "" {
+		if k := p.index[kind+":imdb:"+t.IMDb]; k != "" {
+			return k, nil
+		}
+	}
+	return "", nil
+}
+
+// seasons lists a show's seasons in Plex: season number -> item.
+func (p *plex) seasons(ctx context.Context, showKey string) (map[int]string, error) {
+	var kids plexList
+	if err := p.do(ctx, http.MethodGet, "/library/metadata/"+url.PathEscape(showKey)+"/children", nil, "", &kids); err != nil {
+		return nil, err
+	}
+	out := map[int]string{}
+	for _, m := range kids.MediaContainer.Metadata {
+		if m.Type == "season" && m.Index != nil {
+			out[*m.Index] = m.RatingKey
+		}
+	}
+	return out, nil
+}
+
+// upload gives a Plex item a new poster or background. Plex makes an
+// uploaded picture the one in use.
+func (p *plex) upload(ctx context.Context, ratingKey, art string, pic []byte) error {
+	what := "posters"
+	if art == "backdrop" {
+		what = "arts"
+	}
+	ctype := "image/jpeg"
+	if bytes.HasPrefix(pic, []byte("\x89PNG")) {
+		ctype = "image/png"
+	}
+	err := p.do(ctx, http.MethodPost, "/library/metadata/"+url.PathEscape(ratingKey)+"/"+what, pic, ctype, nil)
+	if err != nil {
+		p.note(err)
+	}
+	return err
+}
+
+// collection is one collection in Plex.
+type collection struct {
+	Key   string `json:"key"`
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
+// collections lists every collection in the movie and show libraries, by name.
+func (p *plex) collections(ctx context.Context) ([]collection, error) {
+	if err := p.ready(ctx); err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	if p.colls != nil && time.Since(p.collAt) < 5*time.Minute {
+		out := p.colls
+		p.mu.Unlock()
+		return out, nil
+	}
+	secs := p.secs
+	p.mu.Unlock()
+	out := []collection{}
+	for _, k := range secs {
+		var l plexList
+		if err := p.do(ctx, http.MethodGet, "/library/sections/"+url.PathEscape(k)+"/collections", nil, "", &l); err != nil {
+			return nil, err
+		}
+		for _, m := range l.MediaContainer.Metadata {
+			if m.RatingKey != "" && m.Title != "" {
+				out = append(out, collection{Key: m.RatingKey, Name: m.Title, Count: m.Count})
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
+	p.mu.Lock()
+	p.colls, p.collAt = out, time.Now()
+	p.mu.Unlock()
+	return out, nil
+}
+
+// memberIDs gives the TMDB ids of the movies in a collection.
+func (p *plex) memberIDs(ctx context.Context, key string) ([]int64, error) {
+	var l plexList
+	if err := p.do(ctx, http.MethodGet, "/library/metadata/"+url.PathEscape(key)+"/children", nil, "", &l); err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []int64
+	for _, m := range l.MediaContainer.Metadata {
+		if id := p.back[m.RatingKey]; id > 0 {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+// plexMedia is the part of a Plex item that says what its file is like.
+type plexMedia struct {
+	MediaContainer struct {
+		Metadata []struct {
+			RatingKey string `json:"ratingKey"`
+			Media     []struct {
+				VideoResolution string `json:"videoResolution"`
+				AudioCodec      string `json:"audioCodec"`
+				Part            []struct {
+					Stream []struct {
+						StreamType   int    `json:"streamType"` // 1 video, 2 audio
+						Codec        string `json:"codec"`
+						Profile      string `json:"profile"`
+						Title        string `json:"displayTitle"`
+						LongTitle    string `json:"extendedDisplayTitle"`
+						ColorTrc     string `json:"colorTrc"`
+						DOVIPresent  bool   `json:"DOVIPresent"`
+						Selected     bool   `json:"selected"`
+						AudioLayout  string `json:"audioChannelLayout"`
+						StreamTypeID int    `json:"-"`
+					} `json:"Stream"`
+				} `json:"Part"`
+			} `json:"Media"`
+		} `json:"Metadata"`
+	} `json:"MediaContainer"`
+}
+
+func plexHeight(s string) int {
+	switch s = strings.ToLower(s); s {
+	case "4k":
+		return 2160
+	case "sd":
+		return 480
+	case "":
+		return 0
+	}
+	n, _ := strconv.Atoi(strings.TrimSuffix(s, "p"))
+	return n
+}
+
+// fileQuality reads resolution, HDR and audio for a title from Plex's own
+// knowledge of its files. It is the fallback for a title HolyArrs has no file
+// for. A show takes the resolution most of its episodes have, and the rest
+// from one of those episodes.
+func (p *plex) fileQuality(ctx context.Context, key string, movie bool) (quality, error) {
+	var q quality
+	item := key
+	if !movie {
+		var eps plexMedia
+		if err := p.do(ctx, http.MethodGet, "/library/metadata/"+url.PathEscape(key)+"/allLeaves", nil, "", &eps); err != nil {
+			return q, err
+		}
+		count, first := map[int]int{}, map[int]string{}
+		best := 0
+		for _, m := range eps.MediaContainer.Metadata {
+			if len(m.Media) == 0 {
+				continue
+			}
+			h := plexHeight(m.Media[0].VideoResolution)
+			if h == 0 {
+				continue
+			}
+			count[h]++
+			if first[h] == "" {
+				first[h] = m.RatingKey
+			}
+			if count[h] > count[best] {
+				best = h
+			}
+		}
+		if best == 0 {
+			return q, nil
+		}
+		item = first[best]
+	}
+	var one plexMedia
+	if err := p.do(ctx, http.MethodGet, "/library/metadata/"+url.PathEscape(item), nil, "", &one); err != nil {
+		return q, err
+	}
+	if len(one.MediaContainer.Metadata) == 0 {
+		return q, nil
+	}
+	// The best file of the item, when it has more than one.
+	for _, m := range one.MediaContainer.Metadata[0].Media {
+		h := plexHeight(m.VideoResolution)
+		if h < q.Resolution || (h == q.Resolution && q.Resolution > 0) {
+			continue
+		}
+		f := quality{Resolution: h, Audio: m.AudioCodec}
+		audioSeen := false
+		for _, part := range m.Part {
+			for _, s := range part.Stream {
+				long := strings.ToUpper(s.Title + " " + s.LongTitle)
+				switch s.StreamType {
+				case 1:
+					if s.DOVIPresent || strings.Contains(long, "DOVI") || strings.Contains(long, "DOLBY VISION") {
+						f.HDR = append(f.HDR, "DV")
+					}
+					switch {
+					case strings.Contains(long, "HDR10+"):
+						f.HDR = append(f.HDR, "HDR10+")
+					case strings.Contains(long, "HDR") || s.ColorTrc == "smpte2084":
+						f.HDR = append(f.HDR, "HDR10")
+					case strings.Contains(long, "HLG") || s.ColorTrc == "arib-std-b67":
+						f.HDR = append(f.HDR, "HLG")
+					}
+				case 2:
+					// The track that plays by default, or else the first one.
+					if audioSeen && !s.Selected {
+						continue
+					}
+					audioSeen = true
+					a := s.Codec
+					if a == "dca" {
+						a = "dts"
+						switch {
+						case strings.Contains(long, "DTS:X") || strings.Contains(long, "DTS-X"):
+							a = "dtsx"
+						case s.Profile != "":
+							a = "dts " + s.Profile // ma, hra, es
+						}
+					}
+					f.Audio = a
+					f.Atmos = strings.Contains(long, "ATMOS")
+				}
+			}
+		}
+		if f.Audio == "dca" {
+			f.Audio = "dts"
+		}
+		q = f
+	}
+	return q, nil
+}
