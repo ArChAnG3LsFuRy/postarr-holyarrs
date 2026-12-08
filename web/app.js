@@ -78,9 +78,11 @@
     badgeBtn.onclick = function () { go('badges.html' + hash(s)); };
     var autoBtn = el('button', 'plain', 'Automatic');
     autoBtn.onclick = function () { go('auto.html' + hash(s)); };
+    var acBtn = el('button', 'plain', 'Auto collections');
+    acBtn.onclick = function () { go('acoll.html' + hash(s)); };
     var collBtn = el('button', 'plain', 'Collections');
     collBtn.onclick = function () { go('clist.html' + hash(s)); };
-    head.append(tabBox, search, collBtn, autoBtn, badgeBtn);
+    head.append(tabBox, search, collBtn, acBtn, autoBtn, badgeBtn);
     app.appendChild(head);
     if (D.error) app.appendChild(el('p', 'note bad', D.error));
     else if (!D.has_key) app.appendChild(el('p', 'note bad', 'Add your TMDB API key in the plugin\'s settings (Plugins → Postarr → Settings), then open this page again.'));
@@ -188,7 +190,9 @@
     var head = el('header');
     var b = el('button', 'plain', '← Back');
     b.onclick = function () { go('index.html' + location.hash); };
-    head.append(b, el('h2', '', 'Collections'));
+    var ac = el('button', 'plain', 'Auto collections');
+    ac.onclick = function () { go('acoll.html' + location.hash); };
+    head.append(b, el('h2', '', 'Collections'), ac);
     app.appendChild(head);
     if (D.error) app.appendChild(el('p', 'note bad', D.error));
     if (!D.plex_on) {
@@ -205,6 +209,162 @@
       grid.appendChild(r);
     });
     app.appendChild(grid);
+  }
+
+  function acoll() {
+    var job = D.job || {}, sets = D.sets || [], lists = (D.lists || []).slice();
+    var head = el('header');
+    var b = el('button', 'plain', '← Back');
+    b.onclick = function () { go('index.html' + location.hash); };
+    head.append(b, el('h2', '', 'Auto collections'));
+    app.appendChild(head);
+    if (D.error) app.appendChild(el('p', 'note bad', D.error));
+    if (!D.plex_on) {
+      app.appendChild(el('p', 'note', 'Automatic collections are made in Plex. Add your Plex address and token in the plugin’s settings first.'));
+      return;
+    }
+    function card(title, blurb) {
+      var c = el('section', 'accard');
+      c.appendChild(el('h3', '', title));
+      if (blurb) c.appendChild(el('p', 'hint', blurb));
+      app.appendChild(c);
+      return c;
+    }
+    function tick(text, small, on) {
+      var l = el('label', 'actick');
+      var box = el('input');
+      box.type = 'checkbox';
+      box.checked = !!on;
+      var w = el('span', '', text);
+      if (small) w.appendChild(el('small', '', small));
+      l.append(box, w);
+      l.box = box;
+      return l;
+    }
+
+    // The top card: what this is, and the three buttons.
+    var top = card('Collections built for you on Plex', 'Tick the sets you want, then Preview changes to see exactly what would be made, updated or deleted. Nothing changes in Plex until you press Apply to Plex. Postarr only ever changes or deletes collections it made itself (' + (D.managed || 0) + ' so far); a collection of your own with the same name is left alone.');
+    var keepL = tick('Keep them up to date after every library scan (charts change, new titles arrive)', '', D.keep);
+    var keep = keepL.box;
+    top.appendChild(keepL);
+    var boxes = {}, mins = {};
+    var bar = el('div', 'acbar');
+    var save = el('button', 'plain', 'Save choices');
+    save.onclick = function () {
+      var s = sets.map(function (x) { return (boxes[x.key].checked ? '1' : '0') + '.' + (parseInt(mins[x.key].value, 10) || x.min); }).join('_');
+      var code = lists.length ? btoa(unescape(encodeURIComponent(JSON.stringify(lists)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') : '';
+      go('acsave~' + s + '~' + (keep.checked ? '1' : '0') + '~x' + code + '.html' + location.hash);
+    };
+    var prev = el('button', 'plain', 'Preview changes');
+    prev.onclick = function () { go('acrun~preview.html' + location.hash); };
+    var rows = job.rows || [], n = { create: 0, update: 0, 'delete': 0, same: 0, skip: 0, kept: 0, failed: 0 };
+    rows.forEach(function (r) { n[r.do] = (n[r.do] || 0) + 1; });
+    var apply = el('button', 'plain primary', 'Apply to Plex');
+    apply.onclick = function () { go('acrun~apply.html' + location.hash); };
+    // Plex is only changed after a preview has shown what would happen.
+    apply.disabled = !!job.running || !job.at || !!job.apply || !!job.err;
+    if (apply.disabled && !job.running) apply.title = 'Preview changes first';
+    prev.disabled = save.disabled = !!job.running;
+    bar.append(save, prev, apply);
+    top.appendChild(bar);
+    if (D.saved) top.appendChild(el('p', 'note good', 'Saved. Nothing in Plex has changed yet: use Preview changes, then Apply to Plex.'));
+    if (job.running) {
+      var pct = job.total ? ' (' + job.done + ' of ' + job.total + ')' : '';
+      top.appendChild(el('p', 'note good', (job.apply ? 'Updating Plex: ' : 'Preview: ') + (job.phase || 'working') + pct + '…'));
+      setTimeout(function () { location.replace('acoll.html' + location.hash); }, 3000);
+    }
+    if (job.err) top.appendChild(el('p', 'note bad', 'It stopped: ' + job.err));
+    (job.notes || []).forEach(function (t) { top.appendChild(el('p', 'note bad', t)); });
+    if (job.at && !job.running) {
+      var did = job.apply;
+      top.appendChild(el('p', 'note' + (did ? ' good' : ''), (did ? 'Done at ' : 'Preview at ') + job.at + ': ' +
+        n.create + (did ? ' made, ' : ' to make, ') + n.update + (did ? ' updated, ' : ' to update, ') + n['delete'] + (did ? ' deleted, ' : ' to delete, ') +
+        n.same + ' already right, ' + n.skip + ' skipped' + (n.failed ? ', ' + n.failed + ' failed' : '') + (n.kept ? ', ' + n.kept + ' kept' : '') + '.' +
+        (did ? '' : ' Press Apply to Plex to do it.')));
+      var words = { create: did ? 'made' : 'new', update: did ? 'updated' : 'update', same: 'no change', skip: 'skipped', 'delete': did ? 'deleted' : 'delete', kept: 'kept', failed: 'failed' };
+      var out = el('div', 'acrows');
+      rows.forEach(function (r) {
+        if (r.do === 'same' && rows.length > 60) return;
+        var line = el('div', 'row');
+        var t = el('span', '', r.name);
+        t.title = r.set + (r.note ? ': ' + r.note : '');
+        var bits = [r.kind === 'show' ? 'shows' : 'movies', words[r.do] || r.do];
+        if (r.do === 'update') bits.push('+' + (r.add || 0) + ' −' + (r.remove || 0));
+        else if (r.count) bits.push(r.count + ' titles');
+        if (r.note) bits.push(r.note);
+        line.append(t, el('small', '', bits.join(' · ')));
+        out.appendChild(line);
+      });
+      top.appendChild(out);
+    }
+
+    // Your own collections: community lists being followed.
+    var own = card('Your own collections', 'Build a collection from an MDBList or Trakt list: paste its web address and give the collection a name. MDBList lists need the MDBList API key' + (D.has_mdb ? '' : ' (not set)') + '; Trakt lists need the Trakt Client ID' + (D.has_trakt ? '' : ' (not set)') + '. Only titles you have are added.');
+    var listBox = el('div', 'aclists');
+    function showLists() {
+      while (listBox.firstChild) listBox.removeChild(listBox.firstChild);
+      if (!lists.length) listBox.appendChild(el('p', 'hint', 'None yet.'));
+      lists.forEach(function (l, i) {
+        var r = el('div', 'row');
+        r.append(el('span', '', l.name), el('small', '', l.ref));
+        var x = el('button', 'plain', 'Remove');
+        x.onclick = function () { lists.splice(i, 1); showLists(); };
+        r.appendChild(x);
+        listBox.appendChild(r);
+      });
+    }
+    showLists();
+    own.appendChild(listBox);
+    var add = el('div', 'acadd');
+    var nameIn = el('input');
+    nameIn.type = 'text';
+    nameIn.placeholder = 'Collection name';
+    var refIn = el('input');
+    refIn.type = 'text';
+    refIn.placeholder = 'https://mdblist.com/lists/… or https://trakt.tv/users/…/lists/…';
+    var addBtn = el('button', 'plain', '+ Add a collection');
+    addBtn.onclick = function () {
+      var nm = nameIn.value.trim(), r = refIn.value.trim();
+      if (!nm || !r) return;
+      lists.push({ name: nm, ref: r });
+      nameIn.value = refIn.value = '';
+      showLists();
+    };
+    add.append(nameIn, refIn, addBtn);
+    own.appendChild(add);
+
+    // One card per group of sets, two to a row.
+    var needs = { mdblist: 'needs an MDBList API key in the plugin’s settings', omdb: 'needs an OMDb API key in the plugin’s settings' };
+    var grid = null, last = '';
+    sets.forEach(function (s) {
+      if (s.group !== last) {
+        grid = el('div', 'acgrid');
+        card(s.group, '').appendChild(grid);
+        last = s.group;
+      }
+      var row = el('div', 'acset');
+      var l = el('label', 'actick');
+      var box = el('input');
+      box.type = 'checkbox';
+      box.checked = !!s.on;
+      boxes[s.key] = box;
+      var w = el('span', '', s.name);
+      if (s.movies) w.appendChild(el('i', 'chip', 'Movies'));
+      if (s.shows) w.appendChild(el('i', 'chip', 'TV'));
+      if (s.have) w.appendChild(el('b', 'onplex', s.have + ' on Plex'));
+      w.appendChild(el('small', '', s.desc + (s.ready ? '' : ' — ' + (needs[s.needs] || 'needs a key'))));
+      l.append(box, w);
+      var mn = el('input', 'min');
+      mn.type = 'number';
+      mn.min = 1;
+      mn.max = 500;
+      mn.value = s.min;
+      mn.title = 'Fewest titles a collection needs before it is made';
+      mins[s.key] = mn;
+      if (s.one) row.append(l); else row.append(l, mn);
+      grid.appendChild(row);
+    });
+    app.appendChild(el('p', 'hint', 'The number beside a set is the fewest titles a collection needs before it is made. Remember to press Save choices after changing anything.'));
   }
 
   function cpick() {
@@ -499,9 +659,102 @@
     test.style.marginBottom = '14px';
     test.onclick = function () { go('auto~plex.html' + location.hash); };
     app.appendChild(test);
+    app.appendChild(el('h3', '', 'Coming from the Postarr app?'));
+    var imp = el('button', 'plain', 'Import from Postarr');
+    imp.style.marginBottom = '14px';
+    imp.onclick = function () { go('import.html' + location.hash); };
+    app.appendChild(imp);
     if (r.last) app.appendChild(el('p', 'note bad', 'Latest problem: ' + r.last));
     if (r.running) setTimeout(function () { location.replace('auto.html' + location.hash); }, 3000);
   }
 
-  ({ list: list, pick: pick, wait: wait, badges: badges, auto: auto, clist: clist, cpick: cpick }[D.view] || list)();
+  function importer() {
+    var p = D.plan || {};
+    var head = el('header');
+    var b = el('button', 'plain', '← Back');
+    b.onclick = function () { go('auto.html' + location.hash); };
+    head.append(b, el('h2', '', 'Import from Postarr'));
+    app.appendChild(head);
+    if (D.error) app.appendChild(el('p', 'note bad', D.error));
+    function card(title, blurb) {
+      var c = el('section', 'accard');
+      c.appendChild(el('h3', '', title));
+      if (blurb) c.appendChild(el('p', 'hint', blurb));
+      app.appendChild(c);
+      return c;
+    }
+    function names(c, n, list, what) {
+      if (!n) return;
+      var more = n > list.length ? ' and ' + (n - list.length) + ' more' : '';
+      c.appendChild(el('p', 'hint', n + ' ' + what + ': ' + list.join(', ') + more + '.'));
+    }
+    if (D.missing) {
+      var how = card('Bring your setup over from the Postarr app', 'If you already use the Postarr app with Plex, this carries on from where you are instead of starting again: the posters, backdrops and season posters you chose, your badges, and your auto collections.');
+      var ol = el('ol', 'steps');
+      ol.appendChild(el('li', '', 'In the Postarr app, open Settings, go to Backup and press Export for HolyArrs. It saves a file called postarr-export.json, with no keys or passwords in it.'));
+      ol.appendChild(el('li', '', 'Copy that file into this plugin’s data folder on the machine HolyArrs runs on: ' + (D.folder || 'plugins/postarr/data inside HolyArrs’ config folder') + ' (that is plugins/postarr/data inside HolyArrs’ config folder).'));
+      ol.appendChild(el('li', '', 'Come back to this page. It shows what would be brought over before anything is imported.'));
+      how.appendChild(ol);
+      var again = el('button', 'plain', 'Look again');
+      again.onclick = function () { go('import.html' + location.hash); };
+      how.appendChild(again);
+      return;
+    }
+    if (!D.plan) return;
+    var when = p.made ? new Date(p.made) : null;
+    var top = card(D.done ? 'Imported' : 'Ready to import', 'From ' + p.file + (when && !isNaN(when) ? ', made ' + when.toLocaleString() : '') + (p.app ? ' by Postarr ' + p.app : '') + '. It lists ' + (p.in_file || 0) + ' titles.');
+    if (D.done) {
+      top.appendChild(el('p', 'note good', 'Done. This was only written down in the plugin: nothing has been sent to HolyArrs or Plex.'));
+    } else {
+      top.appendChild(el('p', 'hint', 'Importing only writes these choices down in the plugin, so it treats them as already made. Nothing is sent to HolyArrs or Plex by the import itself, and nothing in the Postarr app changes.'));
+    }
+    function tick(text, small, on) {
+      var l = el('label', 'actick');
+      var box = el('input');
+      box.type = 'checkbox';
+      box.checked = on;
+      box.disabled = !!D.done;
+      var w = el('span', '', text);
+      w.appendChild(el('small', '', small));
+      l.append(box, w);
+      l.box = box;
+      var row = el('div', 'acset');
+      row.appendChild(l);
+      top.appendChild(row);
+      return box;
+    }
+    var art = tick('Artwork: ' + (p.posters || 0) + ' posters, ' + (p.backdrops || 0) + ' backdrops, ' + (p.seasons || 0) + ' season posters, ' + (p.collart || 0) + ' collection posters',
+      'Kept as picked by hand, so automatic mode leaves them alone. Plex already has them, so Plex’s copies are not sent again; they are only redrawn later if the badges on a title change.' +
+      (p.already ? ' ' + p.already + ' titles already have a poster you picked here and are left as they are.' : '') +
+      (p.notapplied ? ' ' + p.notapplied + ' posters were only suggested in the app and never sent to Plex, so they are not brought over.' : ''), true);
+    var bad = tick('Badges: ' + (p.badges_on || 0) + ' switched on, with their size and opacity',
+      'Replaces the badge settings here: the same badges switched on, in the same places. The few badge styles the app has and this plugin does not (logo colours, flag shape) are not brought over.', true);
+    var col = tick('Auto collections: ' + (p.sets || 0) + ' sets switched on, ' + (p.lists || 0) + ' followed lists, ' + (p.managed || 0) + ' collections in Plex taken over',
+      'Taking a collection over means this plugin may update or delete it, as the app could. Nothing happens to them until you open Auto collections, press Preview changes and then Apply to Plex. “Keep them up to date” is left off.' +
+      (p.foreign ? ' ' + p.foreign + ' collections the app made are of a kind this plugin does not make; they stay untouched.' : ''), true);
+    names(top, p.nomatch_n, p.nomatch || [], 'titles are not in HolyArrs’ library and are skipped');
+    names(top, p.nofetch_n, p.nofetch || [], 'posters came from somewhere this plugin cannot fetch again (uploaded, taken from Plex, or made by the app), so those titles are left exactly as they are');
+    var bar = el('div', 'acbar');
+    if (D.done) {
+      var send = el('button', 'plain primary', 'Send the posters to HolyArrs now');
+      send.title = 'Draws each imported poster with its badges and gives it to HolyArrs. Plex is left as it is.';
+      send.onclick = function () { go('auto~run.html' + location.hash); };
+      var ac = el('button', 'plain', 'Open Auto collections');
+      ac.onclick = function () { go('acoll.html' + location.hash); };
+      var bd = el('button', 'plain', 'Check the badges');
+      bd.onclick = function () { go('badges.html' + location.hash); };
+      bar.append(send, bd, ac);
+      top.appendChild(bar);
+      top.appendChild(el('p', 'hint', 'Sending to HolyArrs takes a while for a big library; the Automatic page shows how far it has got. Once you are happy, stop the Postarr app’s own scans so the two do not undo each other.'));
+    } else {
+      var run = el('button', 'plain primary', 'Import');
+      run.onclick = function () {
+        go('imprun~' + (art.checked ? '1' : '0') + (bad.checked ? '1' : '0') + (col.checked ? '1' : '0') + '.html' + location.hash);
+      };
+      bar.appendChild(run);
+      top.appendChild(bar);
+    }
+  }
+
+  ({ list: list, pick: pick, wait: wait, badges: badges, auto: auto, clist: clist, cpick: cpick, acoll: acoll, 'import': importer }[D.view] || list)();
 })();

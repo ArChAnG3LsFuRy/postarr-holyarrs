@@ -482,5 +482,17 @@ func (a *app) checkSources(ctx context.Context) []map[string]any {
 		_, err = a.omdbAwards(ctx, "tt0111161")
 	}
 	out = append(out, row("OMDb", omdbKey != "", err))
+	err = nil
+	if mdbKey != "" {
+		err = a.more.getJSON(ctx, "MDBList", "https://api.mdblist.com/user?"+url.Values{"apikey": {mdbKey}}.Encode(), nil, &any)
+	}
+	out = append(out, row("MDBList", mdbKey != "", err))
+	err = nil
+	if traktID != "" {
+		var rows []json.RawMessage
+		err = a.more.getJSON(ctx, "Trakt", "https://api.trakt.tv/movies/trending?limit=1",
+			map[string]string{"User-Agent": "Postarr/1.0", "trakt-api-version": "2", "trakt-api-key": traktID}, &rows)
+	}
+	out = append(out, row("Trakt", traktID != "", err))
 	return out
 }

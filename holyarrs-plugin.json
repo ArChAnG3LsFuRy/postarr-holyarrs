@@ -21,7 +21,7 @@
   "icon_file": "icon.svg",
   "min_app_version": "1.3.1",
   "access": {
-    "hosts": ["api.themoviedb.org", "image.tmdb.org", "webservice.fanart.tv", "assets.fanart.tv", "api4.thetvdb.com", "artworks.thetvdb.com", "www.omdbapi.com"],
+    "hosts": ["api.themoviedb.org", "image.tmdb.org", "webservice.fanart.tv", "assets.fanart.tv", "api4.thetvdb.com", "artworks.thetvdb.com", "www.omdbapi.com", "api.mdblist.com", "api.trakt.tv"],
     "folders": [],
     "actions": ["library.read", "library.extras.read", "library.artwork.set", "pages.add", "alerts.events.subscribe"]
   },
@@ -30,6 +30,8 @@
     { "key": "fanart_api_key", "label": "FanArt.tv API key", "type": "secret", "help": "Optional. Adds FanArt.tv's posters, backgrounds and season posters to the choices." },
     { "key": "tvdb_api_key", "label": "TheTVDB API key", "type": "secret", "help": "Optional. Adds TheTVDB's show and season posters to the choices." },
     { "key": "omdb_api_key", "label": "OMDb API key", "type": "secret", "help": "Optional. Needed for the Oscar and Emmy badges." },
+    { "key": "mdblist_api_key", "label": "MDBList API key", "type": "secret", "help": "Optional. Needed for the IMDb Top 250 badge and collections, and to follow MDBList lists." },
+    { "key": "trakt_client_id", "label": "Trakt Client ID", "type": "secret", "help": "Optional. Lets automatic collections follow public Trakt lists." },
     { "key": "language", "label": "Poster language", "type": "text", "default": "en", "help": "Two-letter code. Posters in this language are listed first." },
     { "key": "scan_minutes", "label": "Check the library every (minutes)", "type": "number", "default": 30, "help": "With automatic mode on, how often every title is checked for a new file, poster or badge. 5 or more." },
     { "key": "plex_url", "label": "Plex address", "type": "text", "help": "Optional. Like http://plex:32400. Also add it under Also allow your own server." },

@@ -53,6 +53,7 @@ type quality struct {
 	Streaming, Network, Studio  string `json:"-"`
 	Trending, Popular           bool   `json:"-"`
 	OscarWin, OscarNom, EmmyWin bool   `json:"-"`
+	Top250                      bool   `json:"-"` // in the IMDb Top 250
 	demo                        bool   // the badge page's sample: show every badge at once
 }
 
@@ -381,6 +382,10 @@ func plan(q quality, o layout) []placed {
 	}
 	if q.EmmyWin {
 		ribbon("emmy_winner", o.Emmy, "badges/ribbon/emmys.png")
+	}
+	// After the awards, so an Oscar winner in the same corner keeps its Oscar ribbon.
+	if q.Top250 {
+		ribbon("imdb_top250", o.Top250, "badges/ribbon/imdb.png")
 	}
 	return todo
 }

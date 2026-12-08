@@ -43,7 +43,7 @@ var (
 	pageJS string
 )
 
-var pagePath = regexp.MustCompile(`^(index|pick|apply|wait|badges|layout|textless|auto|release|clist|cpick|capply)((?:~[A-Za-z0-9._-]+)*)\.html$`)
+var pagePath = regexp.MustCompile(`^(index|pick|apply|wait|badges|layout|textless|auto|release|clist|cpick|capply|acoll|acsave|acrun|import|imprun)((?:~[A-Za-z0-9._-]+)*)\.html$`)
 
 // HolyArrs refuses an answer much over a megabyte, and a page carries its
 // pictures inside it, so a page shows a few at a time and keeps to a budget.
@@ -252,6 +252,51 @@ func (a *app) view(ctx context.Context, name string, args []string) map[string]a
 		}
 		key, st := a.startCollJob(args[0], args[1], args[2])
 		return a.waitView(ctx, key, st, 0)
+
+	case "import":
+		return a.importView(ctx, importWhat{true, true, true}, false)
+
+	case "imprun":
+		// imprun~<artwork><badges><collections>, each 1 or 0
+		if len(args) != 1 || len(args[0]) != 3 || strings.Trim(args[0], "01") != "" {
+			return fail("list", errors.New("that page does not exist"))
+		}
+		return a.importView(ctx, importWhat{args[0][0] == '1', args[0][1] == '1', args[0][2] == '1'}, true)
+
+	case "acoll":
+		return a.acView(false, "")
+
+	case "acsave":
+		// acsave~<one "on.min" per set, in order>~<keep>~<x + the followed lists>
+		if len(args) != 3 || !strings.HasPrefix(args[2], "x") {
+			return fail("list", errors.New("that page does not exist"))
+		}
+		in := autoCfg{Keep: args[1] == "1", Sets: map[string]setCfg{}}
+		parts := strings.Split(args[0], "_")
+		for i, d := range setDefs {
+			if i >= len(parts) {
+				break
+			}
+			on, mn, _ := strings.Cut(parts[i], ".")
+			n, _ := strconv.Atoi(mn)
+			in.Sets[d.Key] = setCfg{On: on == "1", Min: n}
+		}
+		if raw, err := base64.RawURLEncoding.DecodeString(args[2][1:]); err != nil || (len(raw) > 0 && json.Unmarshal(raw, &in.Lists) != nil) {
+			return a.acView(false, "Could not read your choices.")
+		}
+		in = cleanAutoCfg(in)
+		a.st.changeAutoColl(func(c *autoCfg) { c.Sets, c.Lists, c.Keep = in.Sets, in.Lists, in.Keep })
+		return a.acView(true, "")
+
+	case "acrun":
+		if len(args) != 1 || (args[0] != "preview" && args[0] != "apply") {
+			return fail("list", errors.New("that page does not exist"))
+		}
+		if !a.plex.on() {
+			return a.acView(false, "Add your Plex address and token in the plugin's settings first.")
+		}
+		a.startAC(args[0] == "apply")
+		return a.acView(false, "")
 
 	case "badges":
 		return a.badgesView(ctx, false, "")
@@ -538,7 +583,7 @@ var sampleQuality = func() quality {
 	return quality{Resolution: 2160, HDR: []string{"DV", "HDR10"}, Audio: "truehd", Atmos: true, IMDb: 7.8, RT: &rt, Metacritic: &mc, Letterboxd: 3.9, TMDB: 7.4,
 		Audience: &aud, Trakt: &tr, Rating: "PG-13", Edition: "extended", Language: "en", Source: "BluRay", Status: "running",
 		Runtime: 122, Versions: 2, AudioLangs: 3, SubLangs: 3, Episodes: 8, Added: time.Now(),
-		Streaming: "Netflix", Network: "HBO", Studio: "Warner Bros. Pictures", Trending: true, Popular: true, OscarWin: true, OscarNom: true, EmmyWin: true, demo: true}
+		Streaming: "Netflix", Network: "HBO", Studio: "Warner Bros. Pictures", Trending: true, Popular: true, OscarWin: true, OscarNom: true, EmmyWin: true, Top250: true, demo: true}
 }()
 
 // badgesView is the page where badges are switched on and dragged into
@@ -559,7 +604,7 @@ func (a *app) badgesView(ctx context.Context, justSaved bool, problem string) ma
 		"language": "Original language", "source": "Source (BluRay, WEB-DL...)", "runtime": "Runtime (movies)", "versions": "More than one version",
 		"audio_langs": "Dual or multi audio", "sub_langs": "Dual or multi subtitles", "status": "Show status", "episodes": "Episode count (shows)", "new": "New (added in the last 14 days)",
 		"hdr": "Dynamic range", "streaming": "Streaming service", "network": "Network", "studio": "Studio", "trending": "Trending", "popular": "Popular",
-		"oscar_winner": "Oscar winner", "oscar_nominee": "Oscar nominee", "emmy_winner": "Emmy winner"}
+		"oscar_winner": "Oscar winner", "oscar_nominee": "Oscar nominee", "emmy_winner": "Emmy winner", "imdb_top250": "IMDb Top 250"}
 	hints := map[string]string{"resolution": "4K-HDR, 1080P, 720P", "audio": "TrueHD, DTS, Dolby, Atmos", "imdb": "IMDb logo and score", "rt": "Critics score",
 		"metacritic": "Metacritic logo and score", "letterboxd": "Average out of 5", "tmdb": "TMDB logo and score", "audience": "Rotten Tomatoes audience score",
 		"trakt": "Trakt logo and rating", "content_rating": "G, PG, PG-13, R, TV-MA...", "edition": "Read from the file name", "language": "Flag for the original language",
@@ -567,7 +612,7 @@ func (a *app) badgesView(ctx context.Context, justSaved bool, problem string) ma
 		"audio_langs": "2 or 3+ audio languages", "sub_langs": "2 or 3+ subtitle languages", "status": "Returning, Ended, Cancelled", "episodes": "Episodes with a file",
 		"new": "Goes away after 14 days", "hdr": "HDR, DV, HDR10+ on its own", "streaming": "Netflix, Disney+, Max, Prime (US)", "network": "TV network logo",
 		"studio": "Production studio logo", "trending": "Trending on TMDB this week", "popular": "Popular on TMDB",
-		"oscar_winner": "Corner ribbon (needs an OMDb key)", "oscar_nominee": "Text badge (needs an OMDb key)", "emmy_winner": "Corner ribbon (needs an OMDb key)"}
+		"oscar_winner": "Corner ribbon (needs an OMDb key)", "oscar_nominee": "Text badge (needs an OMDb key)", "emmy_winner": "Corner ribbon (needs an OMDb key)", "imdb_top250": "Corner ribbon (needs an MDBList key)"}
 	var list []map[string]any
 	for _, b := range plan(sampleQuality, all) {
 		row := map[string]any{"name": b.name, "label": labels[b.name], "inside": b.inside, "text": b.text, "hint": hints[b.name], "ribbon": b.ribbon}

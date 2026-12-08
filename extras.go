@@ -180,13 +180,14 @@ func (a *app) enrich(ctx context.Context, t title, q *quality) {
 	lay := a.st.layout()
 	wantAwards := (lay.OscarWin.On || lay.OscarNom.On || lay.Emmy.On) && omdbKey != ""
 	wantFacts := lay.Streaming.On || lay.Network.On || lay.Studio.On || lay.Popular.On
-	if t.TMDB <= 0 || a.tmdb.key == "" || !(wantAwards || wantFacts || lay.Trending.On) {
+	wantTop := lay.Top250.On && mdbKey != "" && t.Kind == "movie"
+	if t.TMDB <= 0 || a.tmdb.key == "" || !(wantAwards || wantFacts || wantTop || lay.Trending.On) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	imdb := t.IMDb
-	if wantFacts || (wantAwards && imdb == "") {
+	if wantFacts || ((wantAwards || wantTop) && imdb == "") {
 		f := a.tmdbFacts(ctx, t)
 		q.Streaming, q.Network, q.Studio, q.Popular = f.Streaming, f.Network, f.Studio, f.Popular
 		if imdb == "" {
@@ -199,6 +200,9 @@ func (a *app) enrich(ctx context.Context, t title, q *quality) {
 	if wantAwards {
 		w := a.awards(ctx, imdb)
 		q.OscarWin, q.OscarNom, q.EmmyWin = w.Oscar, w.Nominee, w.Emmy
+	}
+	if wantTop && imdb != "" {
+		q.Top250 = a.top250(ctx)[imdb] > 0
 	}
 }
 

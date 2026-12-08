@@ -63,8 +63,11 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		plexKey, _ = a.plex.find(ctx, t)
 	}
 	c := a.st.chosen(t.ID)
+	// A poster brought over from the Postarr app is in Plex already: only
+	// HolyArrs needs it, and Plex's copy stays until something changes.
+	adopt := art == "poster" && !force && c.Adopt && c.Poster == file
 	toHub := force || art != "poster" || c.Poster != file || c.Sig != sig
-	toPlex := plexKey != "" && (force || art != "poster" || c.Poster != file || c.PlexSig != sig)
+	toPlex := plexKey != "" && !adopt && (force || art != "poster" || c.Poster != file || c.PlexSig != sig)
 	if !toHub && !toPlex {
 		return false, nil
 	}
@@ -94,6 +97,9 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		// Plex comes second and never undoes the first: a poster that could
 		// not be sent to Plex is tried again at the next check.
 		plexSig, where := c.PlexSig, "HolyArrs"
+		if adopt {
+			plexSig = sig
+		}
 		if !toHub {
 			where = ""
 		}
@@ -193,9 +199,16 @@ func (a *app) sendSeason(ctx context.Context, t title, n int, key string, p seas
 		q = a.quality(ctx, t)
 	}
 	sig := signature(p.File, q, lay)
+	if p.Adopt && !force {
+		// Brought over from the Postarr app: Plex has this season poster already.
+		p.Sig, p.Adopt = sig, false
+		a.st.setSeason(t.ID, n, p)
+		return false, nil
+	}
 	if p.Sig == sig && !force {
 		return false, nil
 	}
+	p.Adopt = false
 	pic, err := a.grab(ctx, "original", p.File, 20<<20)
 	if err == nil {
 		pic, err = addBadges(pic, q, lay)
@@ -380,6 +393,9 @@ func (a *app) startSync(only map[int64]bool) bool {
 
 func (a *app) sync(ctx context.Context, only map[int64]bool) {
 	auto := a.st.auto()
+	if only == nil {
+		defer a.acKeep()
+	}
 	if only == nil && a.plex.on() {
 		// A full look starts from what Plex has now, so new arrivals are found.
 		_ = a.plex.load(ctx, true)

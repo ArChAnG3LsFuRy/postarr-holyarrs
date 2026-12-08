@@ -60,3 +60,34 @@ select option { background: #1b1f27; color: #e8eaf0; }
 .side.two .switch { padding: 8px 12px; }
 @media (max-width: 520px) { .side.two { grid-template-columns: 1fr; } }
 .switch small { display: block; color: var(--dim); font-size: 11px; font-weight: 400; margin-top: 2px; }
+.acsets h3 { margin: 10px 0 0; }
+.switch .min { width: 58px; margin-left: auto; flex: none; background: var(--bg, #0f1117); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 4px 6px; font: inherit; accent-color: auto; height: auto; }
+.switch > span { min-width: 0; }
+.hint { color: var(--dim); font-size: 13px; margin: 8px 0 14px; }
+.aclists { display: grid; gap: 8px; margin-bottom: 8px; }
+.aclists .row { cursor: default; }
+.acadd { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.acadd input { flex: 1 1 220px; background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; font: inherit; }
+.acbar { display: flex; flex-wrap: wrap; gap: 10px; margin: 16px 0; }
+.plain:disabled { opacity: .45; cursor: not-allowed; }
+.accard { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; margin: 0 0 10px; }
+.accard > h3 { margin: 0 0 4px; font-size: 13px; }
+.accard .hint { margin: 0 0 8px; font-size: 12px; }
+.accard .acbar { margin: 8px 0 2px; gap: 8px; }
+.accard .acbar .plain, .accard .acadd .plain, .accard .acadd input { padding: 5px 12px; font-size: 13px; }
+.accard .note { margin: 10px 0 0; }
+.acgrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 28px; }
+@media (max-width: 640px) { .acgrid { grid-template-columns: 1fr; } }
+.acset { display: flex; align-items: flex-start; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+.acgrid .acset:last-child, .acgrid .acset:nth-last-child(2):nth-child(odd) { border-bottom: 0; }
+.actick { display: flex; align-items: flex-start; gap: 10px; flex: 1; min-width: 0; cursor: pointer; font-weight: 600; font-size: 13px; line-height: 1.25; }
+.actick input { width: 14px; height: 14px; margin: 1px 0 0; flex: none; accent-color: var(--accent); }
+.actick > span { min-width: 0; }
+.actick small { display: block; color: var(--dim); font-size: 11px; font-weight: 400; margin-top: 1px; }
+.chip { font-style: normal; font-weight: 400; font-size: 10px; color: var(--dim); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; margin-left: 6px; vertical-align: 1px; }
+.onplex { color: #4ade80; font-size: 11px; font-weight: 600; margin-left: 8px; }
+.acset .min { width: 50px; flex: none; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; font: inherit; font-size: 12px; }
+.acrows { display: grid; gap: 6px; margin-top: 10px; max-height: 420px; overflow: auto; }
+.acrows .row, .accard .aclists .row { cursor: default; background: var(--bg); }
+.steps { margin: 0 0 12px; padding-left: 20px; font-size: 13px; line-height: 1.5; }
+.steps li { margin-bottom: 6px; }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/jpeg"
 	"io"
@@ -330,7 +331,7 @@ func TestMoreBadges(t *testing.T) {
 	}
 	for _, want := range []string{"resolution", "audio", "imdb", "rt", "metacritic", "letterboxd", "tmdb", "audience", "trakt",
 		"content_rating", "edition", "language", "source", "runtime", "versions", "audio_langs", "sub_langs", "status", "episodes", "new",
-		"hdr", "streaming", "network", "studio", "trending", "popular", "oscar_winner", "oscar_nominee", "emmy_winner"} {
+		"hdr", "streaming", "network", "studio", "trending", "popular", "oscar_winner", "oscar_nominee", "emmy_winner", "imdb_top250"} {
 		if !got[want] {
 			t.Errorf("no %s badge", want)
 		}
@@ -381,5 +382,210 @@ func TestLogosAndAwards(t *testing.T) {
 	lay.OscarWin.On, lay.Emmy.On = true, true
 	if got := plan(quality{OscarWin: true, EmmyWin: true}, lay); len(got) != 1 || got[0].name != "oscar_winner" {
 		t.Errorf("ribbons: %+v", got)
+	}
+}
+
+func TestAutoCollections(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://mdblist.com/lists/sica666/marvel-chronological-order": "mdblist:sica666/marvel-chronological-order",
+		"https://trakt.tv/users/someone/lists/best-of?sort=rank":       "trakt:someone/best-of",
+		"https://trakt.tv/lists/12345":                                 "trakt:12345",
+		"34725":                                                        "mdblist:34725",
+	} {
+		if got, ok := parseList(in); !ok || got != want {
+			t.Errorf("parseList(%q) = %q %v", in, got, ok)
+		}
+	}
+	if _, ok := parseList("https://example.com/../x"); ok {
+		t.Error("a strange address was taken for a list")
+	}
+	it, ok := readItem(json.RawMessage(`{"ratingKey":"7","guid":"plex://movie/abc","title":"Alien","year":1979,"contentRating":"au/M","studio":"Brandywine",
+		"Genre":[{"tag":"Horror"},{"tag":"Science Fiction"}],"Director":[{"tag":"Ridley Scott"}],"Country":[{"tag":"United Kingdom"}],
+		"Media":[{"videoResolution":"4k"}],"Guid":[{"id":"imdb://tt0078748"},{"id":"tmdb://348"}]}`))
+	if !ok || it.TMDB != 348 || it.IMDb != "tt0078748" || it.Res != "4k" || len(it.Genres) != 2 || it.Year != 1979 {
+		t.Fatalf("item misread: %+v", it)
+	}
+	sec := section{Key: "1", Kind: "movie", Items: []libItem{it,
+		{Key: "8", Title: "Aliens", Year: 1986, TMDB: 679, IMDb: "tt0090605", Genres: []string{"Action", "horror"}, Res: "1080", Rating: "M"},
+		{Key: "9", Title: "Heat", Year: 1995, TMDB: 949, IMDb: "tt0113277", Genres: []string{"Crime"}, Res: "1080", Rating: "MA15+"}}}
+	cfg := autoCfg{Sets: map[string]setCfg{"content.genre": {On: true, Min: 2}, "content.franchise": {On: true}, "time.decade": {On: true, Min: 1},
+		"media.resolution": {On: true}, "location.language": {On: true, Min: 1}, "production.streaming": {On: true, Min: 1},
+		"award.oscar_winners": {On: true}, "award.oscar_nominees": {On: true}, "chart.imdb_top250": {On: true}, "chart.tmdb_popular": {On: true}, "chart.letterboxd_top250": {On: true}},
+		Lists: []listCfg{{Name: "Mine", Ref: "trakt:me/mine"}}}
+	src := sources{facts: map[string]fact{"movie:348": {ID: 8091, Name: "Alien Collection", Lang: "en", Prov: []string{"Hulu"}}, "movie:679": {ID: 8091, Name: "Alien Collection", Lang: "en"}, "movie:949": {Lang: "fr"}},
+		awards: map[string]award{"tt0078748": {Oscar: true, Nominee: true}, "tt0090605": {Nominee: true}},
+		charts: map[string]map[int64]bool{"chart.tmdb_popular|movie": {949: true}, "chart.tmdb_popular|show": {348: true}},
+		lists: map[string][]entry{"chart.imdb_top250": {{IMDb: "tt0113277", Kind: "movie"}, {IMDb: "tt9999999", Kind: "movie"}},
+			listKey("trakt:me/mine"): {{TMDB: 679, Kind: "movie"}, {TMDB: 348, Kind: "show"}}},
+		failed: map[string]string{"chart.letterboxd_top250": "no key"}}
+	got := map[string]int{}
+	for _, g := range build(sec, cfg, src) {
+		got[g.Name] = len(g.Keys)
+	}
+	want := map[string]int{"Horror": 2, "Alien Collection": 2, "1970s": 1, "1980s": 1, "1990s": 1, "4K": 1, "1080p": 2, "IMDb Top 250": 1, "Popular": 1, "Mine": 1,
+		"French": 1, "Hulu": 1, "Oscar Winners": 1, "Oscar Nominees": 1}
+	for in, out := range map[string]string{"Netflix": "Netflix", "Disney Plus": "Disney+", "Max": "Max", "HBO Max": "Max", "Amazon Prime Video": "Prime Video", "Paramount+ Amazon Channel": "", "Cinemax": "", "Peacock Premium": "Peacock", "Apple TV Plus": "Apple TV+"} {
+		if streamer(in) != out {
+			t.Errorf("streamer(%q) = %q, want %q", in, streamer(in), out)
+		}
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("collections:\n got %v\nwant %v", got, want)
+	}
+	c := cleanAutoCfg(autoCfg{Sets: map[string]setCfg{"content.genre": {On: true, Min: 9999}, "nonsense": {On: true}},
+		Lists: []listCfg{{Name: " A ", Ref: "12"}, {Name: "", Ref: "13"}, {Name: "B", Ref: "http://evil/x"}}})
+	if len(c.Sets) != 1 || c.Sets["content.genre"].Min != 500 || len(c.Lists) != 1 || c.Lists[0].Ref != "mdblist:12" || c.Lists[0].Name != "A" {
+		t.Errorf("choices not cleaned: %+v", c)
+	}
+}
+
+func TestImportFromPostarr(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `[{"id":1,"kind":"movie","name":"Alien","tmdb_id":348},{"id":2,"kind":"show","name":"Ahsoka","tmdb_id":114461},{"id":3,"kind":"movie","name":"Heat","tmdb_id":949},{"id":4,"kind":"movie","name":"Upload","tmdb_id":77}]`)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	a := &app{tmdb: newTMDB("", ""), jobs: map[string]*applyJob{}, st: openStore(dir), data: dir, hub: newHub(srv.URL, "x"), ctx: context.Background(),
+		pending: map[int64]bool{}, qcache: map[int64]qEntry{}, plex: newPlex("", ""), more: newExtra("", "")}
+	if v := a.importView(context.Background(), importWhat{true, true, true}, false); v["missing"] != true {
+		t.Fatalf("with no file the page should say so: %v", v)
+	}
+	a.st.choose(3, "poster", "mine123456.jpg", false, "s", "s") // already picked here by hand
+	export := `{"format":"postarr-export","version":1,"appVersion":"1.9.0","madeUtc":"2026-12-09T00:00:00Z",
+	 "overlays":{"resolutionEnabled":true,"imdbRatingEnabled":true,"audioCodecEnabled":false,"imdbRatingPos":{"x":0.27,"y":0.30},"resolutionPos":{"x":0.04,"y":0.05},"pillOpacity":0.5,"badgeSizePct":33},
+	 "overlayDefaults":{"imdbRatingPos":{"x":0.17,"y":0.30},"resolutionPos":{"x":0.04,"y":0.05},"pillOpacity":0.78,"badgeSizePct":22},
+	 "titles":[
+	  {"kind":"movie","title":"Alien","tmdb":348,"poster":"https://image.tmdb.org/t/p/original/rBGBbvE28aIcxHnp2VUlfeoRRKI.jpg","posterApplied":true,"backdrop":"https://assets.fanart.tv/fanart/alien-1.jpg","backdropApplied":true},
+	  {"kind":"show","title":"Ahsoka","tmdb":114461,"poster":"https://assets.fanart.tv/fanart/ahsoka-643107c5a9abe.jpg","posterApplied":true,"seasons":[{"n":1,"poster":"https://artworks.thetvdb.com/banners/v4/season/1/posters/a.jpg","applied":true},{"n":2,"poster":"https://image.tmdb.org/t/p/original/abcdef123.jpg","applied":false}]},
+	  {"kind":"movie","title":"Heat","tmdb":949,"poster":"https://image.tmdb.org/t/p/original/other12345.jpg","posterApplied":true},
+	  {"kind":"movie","title":"Upload","tmdb":77,"poster":"/local/upload.jpg","posterApplied":true},
+	  {"kind":"movie","title":"Suggested","tmdb":348000,"poster":"https://image.tmdb.org/t/p/original/zzzzzz1234.jpg","posterApplied":true},
+	  {"kind":"movie","title":"Never sent","tmdb":77,"poster":"https://image.tmdb.org/t/p/original/zzzzzz1234.jpg","posterApplied":false}],
+	 "collectionArt":[{"plexKey":"900","poster":"https://image.tmdb.org/t/p/original/coll123456.jpg","tmdb":8091}],
+	 "autoCollections":{"sets":[{"key":"time.decade","enabled":true,"minItems":5},{"key":"content.genre","enabled":false},{"key":"made.up","enabled":true}],
+	  "custom":[{"id":"c1","name":"Marvel","enabled":true,"source":"mdblist","listRef":"https://mdblist.com/lists/someone/marvel"},{"id":"c2","name":"Typed","enabled":true,"source":"titles","listRef":""}]},
+	 "managed":[{"section":"1","setKey":"time.decade","collectionKey":"1990","title":"1990s","id":"501"},{"section":"1","setKey":"custom","collectionKey":"c1","title":"Marvel","id":"502"},
+	  {"section":"1","setKey":"custom","collectionKey":"c2","title":"Typed","id":"503"},{"section":"1","setKey":"made.up","collectionKey":"x","title":"X","id":"504"}]}`
+	if err := os.WriteFile(dir+"/postarr-export.json", []byte(export), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(dir + "/postarr.json")
+	p, err := a.importRun(context.Background(), importWhat{true, true, true}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Posters != 2 || p.Backdrops != 1 || p.Seasons != 1 || p.Already != 1 || p.NotApplied != 1 || p.NoMatchN != 1 || p.NoFetchN != 1 || p.CollArt != 1 ||
+		p.BadgesOn != 2 || p.Sets != 1 || p.Lists != 1 || p.Managed != 2 || p.Foreign != 2 {
+		t.Fatalf("plan: %+v", p)
+	}
+	if after, _ := os.ReadFile(dir + "/postarr.json"); string(after) != string(before) || a.st.chosen(1).Poster != "" {
+		t.Fatal("looking at an import must not change anything")
+	}
+	if _, err := a.importRun(context.Background(), importWhat{true, true, true}, true); err != nil {
+		t.Fatal(err)
+	}
+	if c := a.st.chosen(1); c.Poster != "rBGBbvE28aIcxHnp2VUlfeoRRKI.jpg" || c.Auto || !c.Adopt || c.Backdrop != "https://assets.fanart.tv/fanart/alien-1.jpg" {
+		t.Errorf("Alien: %+v", c)
+	}
+	if c := a.st.chosen(2); c.Poster != "https://assets.fanart.tv/fanart/ahsoka-643107c5a9abe.jpg" || !c.Seasons["1"].Hand || !c.Seasons["1"].Adopt || c.Seasons["2"].File != "" {
+		t.Errorf("Ahsoka: %+v", c)
+	}
+	if c := a.st.chosen(3); c.Poster != "mine123456.jpg" || c.Adopt {
+		t.Errorf("a poster picked here must be left alone: %+v", c)
+	}
+	if a.st.chosen(4).Poster != "" {
+		t.Error("a picture that cannot be fetched again must not be recorded")
+	}
+	lay := a.st.layout()
+	if !lay.IMDb.On || lay.Audio.On || lay.opacity() != 50 || lay.size() != 150 || lay.IMDb.X != 0.27 || lay.IMDb.Y != 0.30 || lay.Resolution.X != 0.04 {
+		t.Errorf("badges: imdb %+v opacity %d size %d", lay.IMDb, lay.opacity(), lay.size())
+	}
+	cfg := a.st.autoColl()
+	if !cfg.Sets["time.decade"].On || cfg.Sets["time.decade"].Min != 5 || cfg.Keep || len(cfg.Lists) != 1 || cfg.Lists[0].Ref != "mdblist:someone/marvel" ||
+		cfg.Managed["501"].Set != "time.decade" || cfg.Managed["502"].Set != listKey("mdblist:someone/marvel") || len(cfg.Managed) != 2 {
+		t.Errorf("collections: %+v", cfg)
+	}
+	if a.st.coll("900").Poster != "coll123456.jpg" {
+		t.Error("collection poster not brought over")
+	}
+	// A second import finds nothing new to do for the artwork.
+	if p, _ := a.importRun(context.Background(), importWhat{true, false, false}, false); p.Posters != 0 || p.Already != 3 {
+		t.Errorf("second look: %+v", p)
+	}
+	// An adopted poster goes to HolyArrs but never to Plex.
+	if !pagePath.MatchString("imprun~111.html") || !pagePath.MatchString("import.html") {
+		t.Error("the import pages are not allowed")
+	}
+}
+
+type fakePictures struct{ jpg []byte }
+
+func (f fakePictures) RoundTrip(r *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"image/jpeg"}}, Body: io.NopCloser(bytes.NewReader(f.jpg)), Request: r}, nil
+}
+
+// A poster brought over from the Postarr app goes to HolyArrs but not to
+// Plex, which has it already; one picked here goes to both.
+func TestAdoptedPosterLeavesPlexAlone(t *testing.T) {
+	var toHub, toPlex []string
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/artwork") {
+			var b struct {
+				ID int64 `json:"title_id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			toHub = append(toHub, strconv.FormatInt(b.ID, 10))
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer hubSrv.Close()
+	plexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/library/sections":
+			_, _ = io.WriteString(w, `{"MediaContainer":{"Directory":[{"key":"1","type":"movie"}]}}`)
+		case r.URL.Path == "/library/sections/1/all":
+			_, _ = io.WriteString(w, `{"MediaContainer":{"Metadata":[{"ratingKey":"10","type":"movie","Guid":[{"id":"tmdb://348"}]},{"ratingKey":"11","type":"movie","Guid":[{"id":"tmdb://949"}]}]}}`)
+		case r.Method == "POST" || r.Method == "PUT":
+			toPlex = append(toPlex, r.URL.Path)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer plexSrv.Close()
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 600, 900)), nil); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	a := &app{tmdb: newTMDB("k", ""), jobs: map[string]*applyJob{}, st: openStore(dir), data: dir, hub: newHub(hubSrv.URL, "x"), ctx: context.Background(),
+		pending: map[int64]bool{}, qcache: map[int64]qEntry{}, plex: newPlex(plexSrv.URL, "tok"), more: newExtra("", "")}
+	a.plex.bad = ""
+	a.tmdb.c = &http.Client{Transport: fakePictures{buf.Bytes()}}
+	a.st.setLayout(layout{}) // no badges, so nothing else is asked
+	ctx := context.Background()
+	a.st.change(func(s *saved) { s.Choices["1"] = choice{Poster: "adopted123.jpg", Adopt: true} })
+	alien, heat := title{ID: 1, Kind: "movie", Name: "Alien", TMDB: 348}, title{ID: 2, Kind: "movie", Name: "Heat", TMDB: 949}
+	if sent, err := a.syncOne(ctx, alien, false); err != nil || !sent {
+		t.Fatalf("first check: %v %v", sent, err)
+	}
+	if len(toHub) != 1 || len(toPlex) != 0 {
+		t.Fatalf("an adopted poster should go to HolyArrs only: hub %v plex %v", toHub, toPlex)
+	}
+	if c := a.st.chosen(1); c.Adopt || c.Auto || c.Sig == "" || c.PlexSig != c.Sig {
+		t.Fatalf("after the first check: %+v", c)
+	}
+	if sent, _ := a.syncOne(ctx, alien, false); sent || len(toHub) != 1 || len(toPlex) != 0 {
+		t.Fatalf("a second check should do nothing: hub %v plex %v", toHub, toPlex)
+	}
+	// Automatic mode leaves it alone too.
+	if sent, _ := a.syncOne(ctx, alien, true); sent || a.st.chosen(1).Poster != "adopted123.jpg" || len(toPlex) != 0 {
+		t.Fatalf("automatic mode touched an imported poster: plex %v", toPlex)
+	}
+	// One picked here goes to both.
+	if _, err := a.draw(ctx, heat, "poster", "picked1234.jpg", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(toHub) != 2 || len(toPlex) != 1 || toPlex[0] != "/library/metadata/11/posters" {
+		t.Fatalf("a poster picked here: hub %v plex %v", toHub, toPlex)
 	}
 }

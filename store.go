@@ -22,7 +22,7 @@ func (l *layout) all() []*badgeCfg {
 	return []*badgeCfg{&l.Resolution, &l.Audio, &l.IMDb, &l.RT, &l.Metacritic, &l.Letterboxd, &l.TMDB,
 		&l.Audience, &l.Trakt, &l.ContentRating, &l.Edition, &l.Language, &l.Source, &l.Runtime, &l.Versions,
 		&l.AudioLangs, &l.SubLangs, &l.Status, &l.Episodes, &l.New,
-		&l.HDR, &l.Streaming, &l.Network, &l.Studio, &l.Trending, &l.Popular, &l.OscarWin, &l.OscarNom, &l.Emmy}
+		&l.HDR, &l.Streaming, &l.Network, &l.Studio, &l.Trending, &l.Popular, &l.OscarWin, &l.OscarNom, &l.Emmy, &l.Top250}
 }
 
 type layout struct {
@@ -55,6 +55,7 @@ type layout struct {
 	OscarWin      badgeCfg `json:"oscar_winner"`
 	OscarNom      badgeCfg `json:"oscar_nominee"`
 	Emmy          badgeCfg `json:"emmy_winner"`
+	Top250        badgeCfg `json:"imdb_top250"`
 	// Opacity is how dark the box behind each badge is, 0 to 100. Nothing
 	// set means 78, the same as Postarr.
 	Opacity *int `json:"opacity,omitempty"`
@@ -110,6 +111,7 @@ func defaultLayout() layout {
 		OscarWin:      badgeCfg{X: 0.92, Y: 0.95},
 		OscarNom:      badgeCfg{X: 0.96, Y: 0.74},
 		Emmy:          badgeCfg{X: 0.92, Y: 0.95},
+		Top250:        badgeCfg{X: 0.92, Y: 0.95},
 	}
 }
 
@@ -156,6 +158,9 @@ type saved struct {
 	Collections map[string]collPick `json:"collections,omitempty"`
 	// Awards holds what OMDb said about a title's awards, by IMDb id.
 	Awards map[string]award `json:"awards,omitempty"`
+	// AutoColl is the automatic collections: which sets are on, and which
+	// collections in Plex this plugin made.
+	AutoColl autoCfg `json:"auto_collections"`
 }
 
 type choice struct {
@@ -169,6 +174,9 @@ type choice struct {
 	Pref string `json:"pref,omitempty"`
 	// PlexSig is Sig for the copy of the poster sent to Plex.
 	PlexSig string `json:"plex_sig,omitempty"`
+	// Adopt is set on a poster brought over from the Postarr app. Plex has it
+	// already, so Plex's copy is left as it is until something about it changes.
+	Adopt bool `json:"adopt,omitempty"`
 	// Seasons are the season posters sent to Plex, by season number.
 	Seasons map[string]seasonPick `json:"seasons,omitempty"`
 }
@@ -180,6 +188,8 @@ type seasonPick struct {
 	Hand bool   `json:"hand,omitempty"`
 	Pref string `json:"pref,omitempty"`
 	Sig  string `json:"sig,omitempty"`
+	// Adopt is set on a season poster brought over from the Postarr app: Plex has it already.
+	Adopt bool `json:"adopt,omitempty"`
 }
 
 type store struct {
@@ -223,6 +233,18 @@ func (st *store) write() {
 	}
 }
 
+// change alters what is kept in one go, and saves it.
+func (st *store) change(f func(*saved)) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.s.Choices == nil {
+		st.s.Choices = map[string]choice{}
+	}
+	f(&st.s)
+	st.s.Layout = st.s.Layout.clean()
+	st.write()
+}
+
 func (st *store) layout() layout {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -257,7 +279,7 @@ func (st *store) choose(titleID int64, art, file string, auto bool, sig, plexSig
 	if art == "backdrop" {
 		c.Backdrop = file
 	} else {
-		c.Poster, c.Auto, c.Sig, c.PlexSig = file, auto, sig, plexSig
+		c.Poster, c.Auto, c.Sig, c.PlexSig, c.Adopt = file, auto, sig, plexSig, false
 	}
 	st.s.Choices[k] = c
 	st.write()
@@ -279,7 +301,7 @@ func (st *store) release(titleID int64) {
 	defer st.mu.Unlock()
 	k := strconv.FormatInt(titleID, 10)
 	c := st.s.Choices[k]
-	c.Poster, c.Auto, c.Sig, c.Pref, c.PlexSig = "", false, "", "", ""
+	c.Poster, c.Auto, c.Sig, c.Pref, c.PlexSig, c.Adopt = "", false, "", "", "", false
 	st.s.Choices[k] = c
 	st.write()
 }
