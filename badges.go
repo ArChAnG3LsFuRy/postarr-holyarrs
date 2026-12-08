@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/image/draw"
 	"golang.org/x/image/font"
@@ -34,6 +35,25 @@ type quality struct {
 	Metacritic *int    `json:"-"`
 	Letterboxd float64 `json:"-"` // out of 5
 	TMDB       float64 `json:"-"` // out of 10
+	Audience   *int    `json:"-"` // Rotten Tomatoes audience, out of 100
+	Trakt      *int    `json:"-"` // out of 100
+	// What else is known about the title and its file.
+	Rating     string    `json:"-"` // content rating: PG-13, TV-MA...
+	Edition    string    `json:"-"` // the picture's name: extended, directors...
+	Language   string    `json:"-"` // original language, two letters
+	Source     string    `json:"-"` // BluRay, WEB-DL...
+	Status     string    `json:"-"` // a show's: running, ended...
+	Runtime    int       `json:"-"` // minutes, movies only
+	Versions   int       `json:"-"` // files a movie has
+	AudioLangs int       `json:"-"`
+	SubLangs   int       `json:"-"`
+	Episodes   int       `json:"-"` // episodes with a file
+	Added      time.Time `json:"-"` // when the newest file arrived
+	// From TMDB and OMDb.
+	Streaming, Network, Studio  string `json:"-"`
+	Trending, Popular           bool   `json:"-"`
+	OscarWin, OscarNom, EmmyWin bool   `json:"-"`
+	demo                        bool   // the badge page's sample: show every badge at once
 }
 
 func (q quality) empty() bool {
@@ -194,11 +214,13 @@ const (
 
 // placed is one badge ready to draw.
 type placed struct {
+	tag    string // what the badge shows, when its text does not say: the picture's name
 	name   string
 	im     image.Image
 	text   string
 	x, y   float64 // where its anchor sits, as a part of the poster
 	inside float64 // the picture's height inside the box
+	ribbon bool    // a bare corner sash, sized by the poster's width
 }
 
 // plan lists the badges a poster gets: the ones switched on that there is
@@ -210,8 +232,23 @@ func plan(q quality, o layout) []placed {
 			return
 		}
 		if im := badgeImage(file); im != nil {
-			todo = append(todo, placed{name, im, text, c.X, c.Y, inside})
+			todo = append(todo, placed{"", name, im, text, c.X, c.Y, inside, false})
 		}
+	}
+	// more is for the badges added after the first seven: a picture when
+	// there is one for it, otherwise words alone.
+	more := func(name string, c badgeCfg, file, text string) {
+		if !c.On || (file == "" && text == "") {
+			return
+		}
+		var im image.Image
+		if file != "" {
+			im = badgeImage(file)
+		}
+		if im == nil && text == "" {
+			return
+		}
+		todo = append(todo, placed{file, name, im, text, c.X, c.Y, audioInside, false})
 	}
 	add("resolution", o.Resolution, resolutionBadge(q), "", resInside)
 	add("audio", o.Audio, audioBadge(q), "", audioInside)
@@ -234,7 +271,190 @@ func plan(q quality, o layout) []placed {
 	if q.TMDB > 0 {
 		add("tmdb", o.TMDB, "badges/rating/TMDb.png", strconv.FormatFloat(q.TMDB, 'f', 1, 64), audioInside)
 	}
+	if q.Audience != nil {
+		f := "badges/rating/RT-Aud-Rotten.png"
+		if *q.Audience >= 60 {
+			f = "badges/rating/RT-Aud-Fresh.png"
+		}
+		more("audience", o.Audience, f, strconv.Itoa(*q.Audience)+"%")
+	}
+	if q.Trakt != nil {
+		more("trakt", o.Trakt, "badges/rating/Trakt.png", strconv.Itoa(*q.Trakt)+"%")
+	}
+	if q.Rating != "" {
+		if f := ratingBadge(q.Rating); f != "" {
+			more("content_rating", o.ContentRating, f, "")
+		} else {
+			more("content_rating", o.ContentRating, "", q.Rating)
+		}
+	}
+	if q.Edition != "" {
+		more("edition", o.Edition, "badges/edition/"+q.Edition+".png", "")
+	}
+	if q.Language != "" {
+		if c := flagOf[q.Language]; c != "" {
+			more("language", o.Language, "badges/flag/"+c+".png", "")
+		} else {
+			more("language", o.Language, "", strings.ToUpper(q.Language))
+		}
+	}
+	more("source", o.Source, "", q.Source)
+	if q.Runtime > 0 {
+		t := strconv.Itoa(q.Runtime) + "m"
+		if q.Runtime >= 60 {
+			t = strconv.Itoa(q.Runtime/60) + "h " + strconv.Itoa(q.Runtime%60) + "m"
+		}
+		more("runtime", o.Runtime, "", t)
+	}
+	if q.Versions >= 2 {
+		more("versions", o.Versions, "badges/misc/versions.png", "")
+	}
+	if q.AudioLangs >= 3 {
+		more("audio_langs", o.AudioLangs, "badges/misc/multi_audio.png", "")
+	} else if q.AudioLangs == 2 {
+		more("audio_langs", o.AudioLangs, "badges/misc/dual_audio.png", "")
+	}
+	if q.SubLangs >= 3 {
+		more("sub_langs", o.SubLangs, "badges/misc/multi_subs.png", "")
+	} else if q.SubLangs == 2 {
+		more("sub_langs", o.SubLangs, "badges/misc/dual_subs.png", "")
+	}
+	switch s := strings.ToLower(q.Status); {
+	case strings.Contains(s, "running") || strings.Contains(s, "return"):
+		more("status", o.Status, "", "Returning")
+	case strings.Contains(s, "ended"):
+		more("status", o.Status, "", "Ended")
+	case strings.Contains(s, "cancel"):
+		more("status", o.Status, "", "Cancelled")
+	}
+	if q.Episodes > 0 {
+		more("episodes", o.Episodes, "", strconv.Itoa(q.Episodes)+" Episodes")
+	}
+	if !q.Added.IsZero() && time.Since(q.Added) < newDays*24*time.Hour {
+		more("new", o.New, "", "NEW")
+	}
+	if f := hdrBadge(q); f != "" {
+		more("hdr", o.HDR, f, "")
+	}
+	// A logo when there is one, otherwise the name in words.
+	logo := func(name string, c badgeCfg, folder, who string) {
+		if who == "" {
+			return
+		}
+		if f := findLogo(folder, who); f != "" {
+			more(name, c, f, "")
+		} else {
+			more(name, c, "", who)
+		}
+	}
+	logo("streaming", o.Streaming, "streaming", q.Streaming)
+	// A streaming original has the same network and service: one logo is enough.
+	if !(o.Streaming.On && q.Streaming != "" && brandKey(q.Streaming) == brandKey(q.Network)) || q.demo {
+		logo("network", o.Network, "network", q.Network)
+	}
+	logo("studio", o.Studio, "studio", q.Studio)
+	if q.Trending {
+		more("trending", o.Trending, "", "Trending")
+	}
+	if q.Popular {
+		more("popular", o.Popular, "", "Popular")
+	}
+	// Awards are corner ribbons; only one sits in any one corner.
+	ribbon := func(name string, c badgeCfg, file string) {
+		if !c.On {
+			return
+		}
+		for _, p := range todo {
+			if p.ribbon && !q.demo && math.Abs(p.x-c.X) < 0.12 && math.Abs(p.y-c.Y) < 0.12 {
+				return
+			}
+		}
+		if im := badgeImage(file); im != nil {
+			todo = append(todo, placed{file, name, im, "", c.X, c.Y, 1, true})
+		}
+	}
+	if q.OscarWin {
+		ribbon("oscar_winner", o.OscarWin, "badges/ribbon/oscars.png")
+	}
+	if q.OscarNom && (q.demo || !(q.OscarWin && o.OscarWin.On)) {
+		more("oscar_nominee", o.OscarNom, "", "Oscar Nominee")
+	}
+	if q.EmmyWin {
+		ribbon("emmy_winner", o.Emmy, "badges/ribbon/emmys.png")
+	}
 	return todo
+}
+
+// ribbonWidth is a corner ribbon's width as a part of the poster's, as in Postarr.
+const ribbonWidth = 0.22
+
+// hdrBadge names the picture for the HDR kind alone.
+func hdrBadge(q quality) string {
+	f := resolutionBadge(quality{HDR: q.HDR})
+	if f == "" {
+		return ""
+	}
+	return f
+}
+
+// newDays is how long a title wears the NEW badge, as in Postarr.
+const newDays = 14
+
+// ratingBadge names the picture for a content rating, or "" when there is none.
+func ratingBadge(r string) string {
+	k := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(r)), " ", "")
+	k = strings.TrimPrefix(k, "us/")
+	f := map[string]string{"g": "usg", "pg": "uspg", "pg-13": "uspg-13", "pg13": "uspg-13", "r": "usr", "nc-17": "usnc-17", "nc17": "usnc-17",
+		"nr": "usnr", "unrated": "usnr", "notrated": "usnr", "tv-y": "ustv-y", "tvy": "ustv-y", "tv-y7": "ustv-y", "tvy7": "ustv-y",
+		"tv-g": "ustv-g", "tvg": "ustv-g", "tv-pg": "ustv-pg", "tvpg": "ustv-pg", "tv-14": "ustv-14", "tv14": "ustv-14", "tv-ma": "ustv-ma", "tvma": "ustv-ma"}[k]
+	if f == "" {
+		return ""
+	}
+	return "badges/cr/" + f + ".png"
+}
+
+// flagOf gives the flag picture for a language: the country it is most tied to.
+var flagOf = map[string]string{"en": "us", "ja": "jp", "ko": "kr", "zh": "cn", "hi": "in", "sv": "se", "da": "dk", "fr": "fr", "de": "de",
+	"es": "es", "it": "it", "pt": "pt", "ru": "ru", "nl": "nl", "pl": "pl", "tr": "tr", "no": "no", "fi": "fi", "el": "gr", "he": "il",
+	"ar": "sa", "th": "th", "cs": "cz", "hu": "hu", "id": "id", "uk": "ua", "vi": "vn", "ro": "ro", "fa": "ir", "ta": "in", "te": "in"}
+
+// editionOf finds an edition in a file or release name and gives the name
+// of its picture, or "".
+func editionOf(name string) string {
+	n := strings.ToLower(strings.NewReplacer(".", " ", "_", " ", "-", " ").Replace(name))
+	for _, e := range [][2]string{{"director", "directors"}, {"extended", "extended"}, {"unrated", "unrated"}, {"uncut", "uncut"},
+		{"theatrical", "theatrical"}, {"imax", "imax"}, {"ultimate", "ultimate"}, {"criterion", "criterion"}, {"collector", "collector"},
+		{"remaster", "remastered"}, {"definitive", "definitive"}, {"special edition", "special"}, {"anniversary", "anniversary"},
+		{"alternate", "alternate"}, {"final cut", "final"}, {"open matte", "openmatte"}} {
+		if strings.Contains(n, e[0]) {
+			return e[1]
+		}
+	}
+	return ""
+}
+
+// sourceOf turns HolyArrs' word for where a file came from into a label.
+func sourceOf(s string) string {
+	s = strings.ToLower(strings.NewReplacer("-", "", "_", "", " ", "").Replace(s))
+	switch {
+	case s == "":
+		return ""
+	case strings.Contains(s, "remux"):
+		return "Remux"
+	case strings.Contains(s, "bluray") || strings.Contains(s, "bdrip") || strings.Contains(s, "brrip"):
+		return "BluRay"
+	case strings.Contains(s, "webdl"):
+		return "WEB-DL"
+	case strings.Contains(s, "webrip"):
+		return "WEBRip"
+	case strings.Contains(s, "web"):
+		return "WEB"
+	case strings.Contains(s, "hdtv") || s == "tv":
+		return "HDTV"
+	case strings.Contains(s, "dvd"):
+		return "DVD"
+	}
+	return strings.ToUpper(s)
 }
 
 //go:embed fonts/Inter-Medium.ttf
@@ -290,15 +510,30 @@ func addBadges(pic []byte, q quality, o layout) ([]byte, error) {
 
 	// Text is sized from a 1500-pixel poster, as in Postarr, and the box
 	// grows when the text needs it.
-	fontPx := math.Max(float64(h)/1500*fontSize, 8)
-	boxH := math.Max(math.Max(float64(h)*boxHeight, 14), fontPx*1.55)
+	scale := float64(o.size()) / 100
+	fontPx := math.Max(float64(h)/1500*fontSize*scale, 8)
+	boxH := math.Max(math.Max(float64(h)*boxHeight*scale, 14), fontPx*1.55)
 	radius := math.Max(boxH*0.22, 4)
 	padX := boxH * 0.18
 	var face font.Face
 	for _, p := range todo {
-		ib := p.im.Bounds()
+		if p.ribbon {
+			rb := p.im.Bounds()
+			rw := float64(w) * ribbonWidth * scale
+			rh := float64(rb.Dy()) / float64(rb.Dx()) * rw
+			rx := math.Min(math.Max(p.x*float64(w)-rw/2, 0), math.Max(0, float64(w)-rw))
+			ry := math.Min(math.Max(p.y*float64(h)-rh/2, 0), math.Max(0, float64(h)-rh))
+			r := image.Rect(int(math.Round(rx)), int(math.Round(ry)), int(math.Round(rx+rw)), int(math.Round(ry+rh)))
+			draw.CatmullRom.Scale(dst, r, p.im, rb, draw.Over, nil)
+			continue
+		}
+		var ib image.Rectangle
 		ih := boxH * p.inside
-		iw := float64(ib.Dx()) / float64(ib.Dy()) * ih
+		iw := 0.0
+		if p.im != nil {
+			ib = p.im.Bounds()
+			iw = float64(ib.Dx()) / float64(ib.Dy()) * ih
+		}
 		var textW float64
 		if p.text != "" {
 			if face == nil {
@@ -309,8 +544,13 @@ func addBadges(pic []byte, q quality, o layout) ([]byte, error) {
 			textW = float64(font.MeasureString(face, p.text)) / 64
 		}
 		boxW := iw + padX*2
-		if p.text != "" {
-			boxW += textW + boxH*textGap + boxH*textTail
+		gap := boxH * textGap
+		switch {
+		case p.im == nil: // words alone: the same space either side
+			gap = 0
+			boxW = textW + padX*3
+		case p.text != "":
+			boxW += textW + gap + boxH*textTail
 		}
 		cx, cy := p.x*float64(w), p.y*float64(h)
 		// Left side keeps its left edge, right side its right edge, the middle stays centred.
@@ -326,13 +566,19 @@ func addBadges(pic []byte, q quality, o layout) ([]byte, error) {
 		fillRound(dst, bx, by, boxW, boxH, radius, float64(o.opacity())/100)
 		r := image.Rect(int(math.Round(bx+padX)), int(math.Round(by+(boxH-ih)/2)),
 			int(math.Round(bx+padX+iw)), int(math.Round(by+(boxH+ih)/2)))
-		draw.CatmullRom.Scale(dst, r, p.im, ib, draw.Over, nil)
+		if p.im != nil {
+			draw.CatmullRom.Scale(dst, r, p.im, ib, draw.Over, nil)
+		}
+		textX := bx + padX + iw + gap
+		if p.im == nil {
+			textX = bx + padX*1.5
+		}
 		if p.text != "" {
 			m := face.Metrics()
 			// Sit the text's middle on the box's middle.
 			base := by + boxH/2 + (float64(m.Ascent)-float64(m.Descent))/64/2
 			d := font.Drawer{Dst: dst, Src: image.White, Face: face,
-				Dot: fixed.Point26_6{X: fixed.Int26_6((bx + padX + iw + boxH*textGap) * 64), Y: fixed.Int26_6(base * 64)}}
+				Dot: fixed.Point26_6{X: fixed.Int26_6(textX * 64), Y: fixed.Int26_6(base * 64)}}
 			d.DrawString(p.text)
 		}
 	}

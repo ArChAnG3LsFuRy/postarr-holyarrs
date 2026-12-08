@@ -29,11 +29,14 @@ const drawVersion = "2"
 func signature(file string, q quality, lay layout) string {
 	var parts []string
 	for _, p := range plan(q, lay) {
-		parts = append(parts, fmt.Sprintf("%s=%s@%.3f,%.3f", p.name, p.text, p.x, p.y))
+		parts = append(parts, fmt.Sprintf("%s=%s@%.3f,%.3f", p.name, p.text+p.tag, p.x, p.y))
 	}
 	// Only a changed opacity is added, so posters drawn before it existed stay right.
 	if op := lay.opacity(); op != defaultOpacity {
 		parts = append(parts, "opacity="+strconv.Itoa(op))
+	}
+	if sz := lay.size(); sz != 100 {
+		parts = append(parts, "size="+strconv.Itoa(sz))
 	}
 	sum := sha256.Sum256([]byte(drawVersion + "|" + file + "|" + resolutionBadge(q) + "|" + audioBadge(q) + "|" + fmt.Sprint(parts)))
 	return hex.EncodeToString(sum[:8])
@@ -137,6 +140,7 @@ func (a *app) quality(ctx context.Context, t title) quality {
 			}
 		}
 	}
+	a.enrich(ctx, t, &q)
 	a.mu.Lock()
 	if len(a.qcache) > 500 {
 		a.qcache = map[int64]qEntry{}

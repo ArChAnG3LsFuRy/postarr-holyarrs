@@ -534,7 +534,11 @@ func (a *app) waitView(ctx context.Context, key string, st *applyJob, n int) map
 // The picture the badge page is shown on: something a file could really be.
 var sampleQuality = func() quality {
 	rt, mc := 92, 74
-	return quality{Resolution: 2160, HDR: []string{"DV", "HDR10"}, Audio: "truehd", Atmos: true, IMDb: 7.8, RT: &rt, Metacritic: &mc, Letterboxd: 3.9, TMDB: 7.4}
+	aud, tr := 88, 81
+	return quality{Resolution: 2160, HDR: []string{"DV", "HDR10"}, Audio: "truehd", Atmos: true, IMDb: 7.8, RT: &rt, Metacritic: &mc, Letterboxd: 3.9, TMDB: 7.4,
+		Audience: &aud, Trakt: &tr, Rating: "PG-13", Edition: "extended", Language: "en", Source: "BluRay", Status: "running",
+		Runtime: 122, Versions: 2, AudioLangs: 3, SubLangs: 3, Episodes: 8, Added: time.Now(),
+		Streaming: "Netflix", Network: "HBO", Studio: "Warner Bros. Pictures", Trending: true, Popular: true, OscarWin: true, OscarNom: true, EmmyWin: true, demo: true}
 }()
 
 // badgesView is the page where badges are switched on and dragged into
@@ -543,20 +547,36 @@ func (a *app) badgesView(ctx context.Context, justSaved bool, problem string) ma
 	lay := a.st.layout()
 	out := map[string]any{
 		"view": "badges", "layout": lay, "defaults": defaultLayout(), "saved": justSaved,
-		"box": boxHeight, "opacity": lay.opacity(), "font": fontSize, "gap": textGap, "tail": textTail,
+		"box": boxHeight, "opacity": lay.opacity(), "size": lay.size(), "font": fontSize, "gap": textGap, "tail": textTail, "ribbon": ribbonWidth,
 	}
 	// Every badge, switched on, as it would look on a title that has everything.
 	all := lay
 	for _, b := range all.all() {
 		b.On = true
 	}
-	labels := map[string]string{"resolution": "Resolution and HDR", "audio": "Audio", "imdb": "IMDb rating", "rt": "Rotten Tomatoes", "metacritic": "Metacritic", "letterboxd": "Letterboxd", "tmdb": "TMDB score"}
+	labels := map[string]string{"resolution": "Resolution and HDR", "audio": "Audio", "imdb": "IMDb rating", "rt": "Rotten Tomatoes", "metacritic": "Metacritic", "letterboxd": "Letterboxd", "tmdb": "TMDB score",
+		"audience": "RT audience score", "trakt": "Trakt rating", "content_rating": "Content rating", "edition": "Edition (extended, director's cut...)",
+		"language": "Original language", "source": "Source (BluRay, WEB-DL...)", "runtime": "Runtime (movies)", "versions": "More than one version",
+		"audio_langs": "Dual or multi audio", "sub_langs": "Dual or multi subtitles", "status": "Show status", "episodes": "Episode count (shows)", "new": "New (added in the last 14 days)",
+		"hdr": "Dynamic range", "streaming": "Streaming service", "network": "Network", "studio": "Studio", "trending": "Trending", "popular": "Popular",
+		"oscar_winner": "Oscar winner", "oscar_nominee": "Oscar nominee", "emmy_winner": "Emmy winner"}
+	hints := map[string]string{"resolution": "4K-HDR, 1080P, 720P", "audio": "TrueHD, DTS, Dolby, Atmos", "imdb": "IMDb logo and score", "rt": "Critics score",
+		"metacritic": "Metacritic logo and score", "letterboxd": "Average out of 5", "tmdb": "TMDB logo and score", "audience": "Rotten Tomatoes audience score",
+		"trakt": "Trakt logo and rating", "content_rating": "G, PG, PG-13, R, TV-MA...", "edition": "Read from the file name", "language": "Flag for the original language",
+		"source": "REMUX, BluRay, WEB, HDTV, DVD", "runtime": "Movie length, e.g. 2h 12m", "versions": "When a movie has more than one file",
+		"audio_langs": "2 or 3+ audio languages", "sub_langs": "2 or 3+ subtitle languages", "status": "Returning, Ended, Cancelled", "episodes": "Episodes with a file",
+		"new": "Goes away after 14 days", "hdr": "HDR, DV, HDR10+ on its own", "streaming": "Netflix, Disney+, Max, Prime (US)", "network": "TV network logo",
+		"studio": "Production studio logo", "trending": "Trending on TMDB this week", "popular": "Popular on TMDB",
+		"oscar_winner": "Corner ribbon (needs an OMDb key)", "oscar_nominee": "Text badge (needs an OMDb key)", "emmy_winner": "Corner ribbon (needs an OMDb key)"}
 	var list []map[string]any
 	for _, b := range plan(sampleQuality, all) {
-		var buf bytes.Buffer
-		_ = png.Encode(&buf, b.im)
-		list = append(list, map[string]any{"name": b.name, "label": labels[b.name], "inside": b.inside, "text": b.text,
-			"img": "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())})
+		row := map[string]any{"name": b.name, "label": labels[b.name], "inside": b.inside, "text": b.text, "hint": hints[b.name], "ribbon": b.ribbon}
+		if b.im != nil {
+			var buf bytes.Buffer
+			_ = png.Encode(&buf, b.im)
+			row["img"] = "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+		}
+		list = append(list, row)
 	}
 	out["badges"] = list
 	if problem != "" {

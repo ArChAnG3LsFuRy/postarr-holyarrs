@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // qualityOf works out what badges a title should carry from the files
@@ -28,6 +29,7 @@ func (h *hub) qualityOf(ctx context.Context, t title) quality {
 			collect(raw, &found)
 			if i == 0 {
 				readScores(raw, &scores)
+				readTitle(raw, &scores)
 			}
 		}
 	}
@@ -56,12 +58,32 @@ func (h *hub) qualityOf(ctx context.Context, t title) quality {
 					scores.Metacritic = &n
 				case "letterboxd":
 					scores.Letterboxd = s.Value / s.Max * 5
+				case "rt_audience":
+					scores.Audience = &n
+				case "trakt":
+					scores.Trakt = &n
 				}
 			}
 		}
 	}
 	q := pick(found, kind == "movie")
 	q.IMDb, q.RT, q.Metacritic, q.Letterboxd, q.TMDB = scores.IMDb, scores.RT, scores.Metacritic, scores.Letterboxd, scores.TMDB
+	q.Audience, q.Trakt, q.Rating, q.Language = scores.Audience, scores.Trakt, scores.Rating, scores.Language
+	// What the files say together.
+	for _, f := range found {
+		if f.Added.After(q.Added) {
+			q.Added = f.Added
+		}
+	}
+	if kind == "movie" {
+		q.Versions = len(found)
+		if q.Runtime = scores.Runtime; q.Runtime == 0 {
+			q.Runtime = pick(found, true).Runtime
+		}
+	} else {
+		q.Status, q.Episodes = scores.Status, len(found)
+		q.Runtime, q.Edition = 0, ""
+	}
 	return q
 }
 
@@ -90,6 +112,30 @@ func readScores(raw any, q *quality) {
 	}
 }
 
+// readTitle takes what the title itself says: its rating, language, length
+// and, for a show, whether it is still running.
+func readTitle(raw any, q *quality) {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return
+	}
+	if inner, ok := m["title"].(map[string]any); ok {
+		m = inner
+	}
+	str := func(keys ...string) string {
+		for _, k := range keys {
+			if s, ok := field(m, k).(string); ok && s != "" {
+				return s
+			}
+		}
+		return ""
+	}
+	q.Rating = str("rating", "content_rating", "certification")
+	q.Language = strings.ToLower(str("original_language"))
+	q.Status = str("status")
+	q.Runtime = int(num(field(m, "runtime_minutes")))
+}
+
 // collect walks whatever HolyArrs sent and gathers every file's quality. A
 // file is any object with a "quality" object inside; its "media_info" is
 // looked at too, for Atmos and for anything the quality leaves out.
@@ -107,10 +153,37 @@ func collect(v any, out *[]quality) {
 			if s, ok := field(qm, "resolution").(string); ok && q.Resolution == 0 {
 				q.Resolution, _ = strconv.Atoi(strings.TrimRight(strings.ToLower(s), "pi"))
 			}
-			if mi, ok := field(x, "media_info").(map[string]any); ok {
+			mi, ok := field(x, "media_info").(map[string]any)
+			if !ok {
+				mi, _ = field(x, "mediainfo").(map[string]any)
+			}
+			if mi != nil {
 				fromMediaInfo(mi, &q)
-			} else if mi, ok := field(x, "mediainfo").(map[string]any); ok {
-				fromMediaInfo(mi, &q)
+				if l, ok := field(mi, "audio_languages").([]any); ok {
+					q.AudioLangs = len(l)
+				}
+				if l, ok := field(mi, "subtitle_languages").([]any); ok {
+					q.SubLangs = len(l)
+				}
+				q.Runtime = int(num(field(mi, "runtime_seconds"))) / 60
+			}
+			// Where the file came from: the quality says, or the step does ("2160p_web").
+			src, _ := field(qm, "source").(string)
+			if src == "" && mi != nil {
+				if step, ok := field(mi, "step").(string); ok {
+					if _, after, found := strings.Cut(step, "_"); found {
+						src = after
+					}
+				}
+			}
+			q.Source = sourceOf(src)
+			for _, k := range []string{"release_name", "relative_path", "path"} {
+				if s, ok := field(x, k).(string); ok && q.Edition == "" {
+					q.Edition = editionOf(s)
+				}
+			}
+			if s, ok := field(x, "added_at").(string); ok {
+				q.Added, _ = time.Parse(time.RFC3339Nano, s)
 			}
 			if !q.empty() {
 				*out = append(*out, q)

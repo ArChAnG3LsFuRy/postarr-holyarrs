@@ -315,3 +315,71 @@ func TestPlexFileQuality(t *testing.T) {
 		t.Fatalf("got %+v, %s, %s", q, resolutionBadge(q), audioBadge(q))
 	}
 }
+
+func TestMoreBadges(t *testing.T) {
+	all := defaultLayout()
+	for _, b := range all.all() {
+		b.On = true
+	}
+	got := map[string]bool{}
+	for _, p := range plan(sampleQuality, all) {
+		got[p.name] = true
+		if p.im == nil && p.text == "" {
+			t.Fatalf("%s has nothing to show", p.name)
+		}
+	}
+	for _, want := range []string{"resolution", "audio", "imdb", "rt", "metacritic", "letterboxd", "tmdb", "audience", "trakt",
+		"content_rating", "edition", "language", "source", "runtime", "versions", "audio_langs", "sub_langs", "status", "episodes", "new",
+		"hdr", "streaming", "network", "studio", "trending", "popular", "oscar_winner", "oscar_nominee", "emmy_winner"} {
+		if !got[want] {
+			t.Errorf("no %s badge", want)
+		}
+	}
+	// Words alone must draw too.
+	im := image.NewRGBA(image.Rect(0, 0, 600, 900))
+	var buf bytes.Buffer
+	_ = jpeg.Encode(&buf, im, nil)
+	if _, err := addBadges(buf.Bytes(), sampleQuality, all); err != nil {
+		t.Fatal(err)
+	}
+	if editionOf("Blade.Runner.1982.The.Final.Cut.2160p") != "final" || sourceOf("2160p_web") != "WEB" || ratingBadge("TV-MA") == "" {
+		t.Fatal("edition, source or rating not recognised")
+	}
+	var found []quality
+	var raw any
+	_ = json.Unmarshal([]byte(`{"slots":[{"file":{"Quality":{"resolution":2160},"release_name":"Film.Extended.2160p","added_at":"2026-12-07T21:43:09.8Z",
+		"MediaInfo":{"audio_languages":["en","it"],"subtitle_languages":["en","it","fr"],"step":"2160p_bluray","runtime_seconds":7200}}}]}`), &raw)
+	collect(raw, &found)
+	if len(found) != 1 || found[0].Edition != "extended" || found[0].AudioLangs != 2 || found[0].SubLangs != 3 || found[0].Source != "BluRay" || found[0].Runtime != 120 || found[0].Added.IsZero() {
+		t.Fatalf("file facts: %+v", found)
+	}
+}
+
+func TestLogosAndAwards(t *testing.T) {
+	for folder, names := range map[string][]string{
+		"streaming": {"Netflix", "Disney Plus", "Amazon Prime Video", "Apple TV+", "Max", "Paramount Plus Essential"},
+		"network":   {"HBO", "AMC"},
+		"studio":    {"Warner Bros. Pictures"},
+	} {
+		for _, n := range names {
+			if findLogo(folder, n) == "" {
+				t.Errorf("no %s logo for %s", folder, n)
+			}
+		}
+	}
+	if brandKey("Apple TV+") != brandKey("Apple TV") || brandKey("Disney Channel") == brandKey("Disney+") {
+		t.Error("brands mixed up")
+	}
+	w := readAwards("Won 7 Oscars. 21 wins & 31 nominations total")
+	n := readAwards("Nominated for 3 Oscars. 5 wins")
+	e := readAwards("Won 2 Primetime Emmys. 10 wins")
+	if !w.Oscar || w.Nominee || !n.Nominee || n.Oscar || !e.Emmy {
+		t.Errorf("awards misread: %+v %+v %+v", w, n, e)
+	}
+	// An Oscar winner and an Emmy winner in one corner: only one ribbon.
+	lay := defaultLayout()
+	lay.OscarWin.On, lay.Emmy.On = true, true
+	if got := plan(quality{OscarWin: true, EmmyWin: true}, lay); len(got) != 1 || got[0].name != "oscar_winner" {
+		t.Errorf("ribbons: %+v", got)
+	}
+}

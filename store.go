@@ -19,20 +19,55 @@ type badgeCfg struct {
 // layout is every badge's place. The defaults are Postarr's.
 // all lists every badge, for code that treats them alike.
 func (l *layout) all() []*badgeCfg {
-	return []*badgeCfg{&l.Resolution, &l.Audio, &l.IMDb, &l.RT, &l.Metacritic, &l.Letterboxd, &l.TMDB}
+	return []*badgeCfg{&l.Resolution, &l.Audio, &l.IMDb, &l.RT, &l.Metacritic, &l.Letterboxd, &l.TMDB,
+		&l.Audience, &l.Trakt, &l.ContentRating, &l.Edition, &l.Language, &l.Source, &l.Runtime, &l.Versions,
+		&l.AudioLangs, &l.SubLangs, &l.Status, &l.Episodes, &l.New,
+		&l.HDR, &l.Streaming, &l.Network, &l.Studio, &l.Trending, &l.Popular, &l.OscarWin, &l.OscarNom, &l.Emmy}
 }
 
 type layout struct {
-	Resolution badgeCfg `json:"resolution"`
-	Audio      badgeCfg `json:"audio"`
-	IMDb       badgeCfg `json:"imdb"`
-	RT         badgeCfg `json:"rt"`
-	Metacritic badgeCfg `json:"metacritic"`
-	Letterboxd badgeCfg `json:"letterboxd"`
-	TMDB       badgeCfg `json:"tmdb"`
+	Resolution    badgeCfg `json:"resolution"`
+	Audio         badgeCfg `json:"audio"`
+	IMDb          badgeCfg `json:"imdb"`
+	RT            badgeCfg `json:"rt"`
+	Metacritic    badgeCfg `json:"metacritic"`
+	Letterboxd    badgeCfg `json:"letterboxd"`
+	TMDB          badgeCfg `json:"tmdb"`
+	Audience      badgeCfg `json:"audience"`
+	Trakt         badgeCfg `json:"trakt"`
+	ContentRating badgeCfg `json:"content_rating"`
+	Edition       badgeCfg `json:"edition"`
+	Language      badgeCfg `json:"language"`
+	Source        badgeCfg `json:"source"`
+	Runtime       badgeCfg `json:"runtime"`
+	Versions      badgeCfg `json:"versions"`
+	AudioLangs    badgeCfg `json:"audio_langs"`
+	SubLangs      badgeCfg `json:"sub_langs"`
+	Status        badgeCfg `json:"status"`
+	Episodes      badgeCfg `json:"episodes"`
+	New           badgeCfg `json:"new"`
+	HDR           badgeCfg `json:"hdr"`
+	Streaming     badgeCfg `json:"streaming"`
+	Network       badgeCfg `json:"network"`
+	Studio        badgeCfg `json:"studio"`
+	Trending      badgeCfg `json:"trending"`
+	Popular       badgeCfg `json:"popular"`
+	OscarWin      badgeCfg `json:"oscar_winner"`
+	OscarNom      badgeCfg `json:"oscar_nominee"`
+	Emmy          badgeCfg `json:"emmy_winner"`
 	// Opacity is how dark the box behind each badge is, 0 to 100. Nothing
 	// set means 78, the same as Postarr.
 	Opacity *int `json:"opacity,omitempty"`
+	// Size is how big the badges are, as a percentage of the usual size.
+	Size *int `json:"size,omitempty"`
+}
+
+// size is the badge size as a whole percentage, 100 being the usual.
+func (l layout) size() int {
+	if l.Size == nil {
+		return 100
+	}
+	return min(max(*l.Size, 50), 200)
 }
 
 // opacity is the badge background's darkness as a whole percentage.
@@ -52,11 +87,39 @@ func defaultLayout() layout {
 		Metacritic: badgeCfg{On: false, X: 0.04, Y: 0.46},
 		Letterboxd: badgeCfg{On: false, X: 0.04, Y: 0.54},
 		TMDB:       badgeCfg{On: false, X: 0.04, Y: 0.62},
+		// The rest sit where Postarr puts them.
+		Audience:      badgeCfg{X: 0.04, Y: 0.70},
+		Trakt:         badgeCfg{X: 0.04, Y: 0.78},
+		ContentRating: badgeCfg{X: 0.96, Y: 0.06},
+		Edition:       badgeCfg{X: 0.50, Y: 0.13},
+		Language:      badgeCfg{X: 0.96, Y: 0.13},
+		Source:        badgeCfg{X: 0.96, Y: 0.21},
+		Runtime:       badgeCfg{X: 0.04, Y: 0.21},
+		Versions:      badgeCfg{X: 0.96, Y: 0.29},
+		AudioLangs:    badgeCfg{X: 0.96, Y: 0.37},
+		SubLangs:      badgeCfg{X: 0.96, Y: 0.45},
+		Status:        badgeCfg{X: 0.04, Y: 0.13},
+		Episodes:      badgeCfg{X: 0.96, Y: 0.95},
+		New:           badgeCfg{X: 0.50, Y: 0.21},
+		HDR:           badgeCfg{X: 0.50, Y: 0.95},
+		Streaming:     badgeCfg{X: 0.04, Y: 0.95},
+		Network:       badgeCfg{X: 0.04, Y: 0.88},
+		Studio:        badgeCfg{X: 0.04, Y: 0.81},
+		Trending:      badgeCfg{X: 0.50, Y: 0.29},
+		Popular:       badgeCfg{X: 0.50, Y: 0.37},
+		OscarWin:      badgeCfg{X: 0.92, Y: 0.95},
+		OscarNom:      badgeCfg{X: 0.96, Y: 0.74},
+		Emmy:          badgeCfg{X: 0.92, Y: 0.95},
 	}
 }
 
 func (l layout) any() bool {
-	return l.Resolution.On || l.Audio.On || l.IMDb.On || l.RT.On || l.Metacritic.On || l.Letterboxd.On || l.TMDB.On
+	for _, b := range l.all() {
+		if b.On {
+			return true
+		}
+	}
+	return false
 }
 
 func clamp01(v float64) float64 {
@@ -91,6 +154,8 @@ type saved struct {
 	Choices map[string]choice `json:"choices"`
 	// Collections holds the pictures picked for Plex collections, by Plex's id.
 	Collections map[string]collPick `json:"collections,omitempty"`
+	// Awards holds what OMDb said about a title's awards, by IMDb id.
+	Awards map[string]award `json:"awards,omitempty"`
 }
 
 type choice struct {
@@ -300,5 +365,30 @@ func (st *store) setColl(key string, c collPick) {
 		st.s.Collections = map[string]collPick{}
 	}
 	st.s.Collections[key] = c
+	st.write()
+}
+
+// award is a title's big awards, and when OMDb was asked.
+type award struct {
+	Oscar   bool  `json:"oscar,omitempty"`
+	Nominee bool  `json:"nominee,omitempty"`
+	Emmy    bool  `json:"emmy,omitempty"`
+	At      int64 `json:"at"`
+}
+
+func (st *store) award(imdb string) (award, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	w, ok := st.s.Awards[imdb]
+	return w, ok
+}
+
+func (st *store) setAward(imdb string, w award) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.s.Awards == nil {
+		st.s.Awards = map[string]award{}
+	}
+	st.s.Awards[imdb] = w
 	st.write()
 }

@@ -272,24 +272,38 @@
     app.appendChild(el('p', 'note', 'Turn badges on, then drag them on the poster. A badge only appears on a title when HolyArrs has a file for it and knows its quality.'));
 
     var wrap = el('div', 'editor');
-    var side = el('div', 'side');
+    var side = el('div', 'side two');
     var stage = el('div', 'stage');
     if (D.poster) stage.style.backgroundImage = 'url(' + D.poster + ')';
-    var boxes = {};
+    var boxes = {}, scale = (D.size || 100) / 100;
 
     function place(n) {
       var b = boxes[n], c = L[n], W = stage.clientWidth, H = stage.clientHeight;
       b.hidden = !c.on;
       if (!c.on) return;
-      var fontPx = Math.max(H / 1500 * D.font, 8);
-      var boxH = Math.max(H * D.box, 14, fontPx * 1.55);
+      if (info[n].ribbon) {
+        // A corner ribbon: no box, sized by the poster's width, held by its middle.
+        var rw = W * D.ribbon * scale;
+        b.style.height = 'auto';
+        b.style.padding = '0';
+        b.style.background = 'none';
+        if (b.pic) { b.pic.style.width = rw + 'px'; b.pic.style.height = 'auto'; }
+        var rh = b.offsetHeight;
+        b.style.left = Math.min(Math.max(c.x * W - rw / 2, 0), Math.max(0, W - rw)) + 'px';
+        b.style.top = Math.min(Math.max(c.y * H - rh / 2, 0), Math.max(0, H - rh)) + 'px';
+        return;
+      }
+      var fontPx = Math.max(H / 1500 * D.font * scale, 8);
+      var boxH = Math.max(H * D.box * scale, 14, fontPx * 1.55);
       b.style.height = boxH + 'px';
       b.style.borderRadius = Math.max(boxH * 0.22, 4) + 'px';
       b.style.padding = '0 ' + (boxH * 0.18) + 'px';
-      b.firstChild.style.height = (boxH * info[n].inside) + 'px';
-      if (b.children[1]) {
-        b.children[1].style.fontSize = fontPx + 'px';
-        b.children[1].style.margin = '0 ' + (boxH * D.tail) + 'px 0 ' + (boxH * D.gap) + 'px';
+      var pic = b.pic, words = b.words;
+      if (pic) pic.style.height = (boxH * info[n].inside) + 'px';
+      if (words) {
+        words.style.fontSize = fontPx + 'px';
+        // Words alone sit evenly in the box; beside a picture they follow it.
+        words.style.margin = pic ? '0 ' + (boxH * D.tail) + 'px 0 ' + (boxH * D.gap) + 'px' : '0 ' + (boxH * 0.09) + 'px';
       }
       var bw = b.offsetWidth, cx = c.x * W;
       var x = c.x > 0.55 ? cx - bw : c.x >= 0.45 ? cx - bw / 2 : cx;
@@ -306,18 +320,26 @@
       box.type = 'checkbox';
       box.checked = !!L[n].on;
       box.onchange = function () { L[n].on = box.checked; place(n); };
-      row.append(box, el('span', '', info[n].label));
+      var words = el('span', '', info[n].label);
+      if (info[n].hint) words.appendChild(el('small', '', info[n].hint));
+      row.append(box, words);
       side.appendChild(row);
 
       var b = el('div', 'badge');
       b.style.background = 'rgba(0,0,0,' + (D.opacity / 100) + ')';
-      var img = el('img');
-      img.alt = info[n].label;
-      img.draggable = false;
-      img.src = info[n].img;
-      img.onload = function () { place(n); };
-      b.appendChild(img);
-      if (info[n].text) b.appendChild(el('span', '', info[n].text));
+      if (info[n].img) {
+        var img = el('img');
+        img.alt = info[n].label;
+        img.draggable = false;
+        img.src = info[n].img;
+        img.onload = function () { place(n); };
+        b.appendChild(img);
+        b.pic = img;
+      }
+      if (info[n].text) {
+        b.words = el('span', '', info[n].text);
+        b.appendChild(b.words);
+      }
       boxes[n] = b;
       stage.appendChild(b);
 
@@ -335,7 +357,7 @@
         // The same rule the plugin draws by: a badge on the left keeps its left
         // edge, one on the right its right edge, one in the middle its centre.
         var mid = (left + bw / 2) / W;
-        L[n].x = mid < 0.45 ? left / W : mid > 0.55 ? (left + bw) / W : mid;
+        L[n].x = info[n].ribbon ? mid : mid < 0.45 ? left / W : mid > 0.55 ? (left + bw) / W : mid;
         L[n].y = (top + bh / 2) / H;
         b.style.left = left + 'px';
         b.style.top = top + 'px';
@@ -357,11 +379,32 @@
     function shade() {
       opVal.textContent = op.value + '%';
       L.opacity = parseInt(op.value, 10);
-      names.forEach(function (n) { boxes[n].style.background = 'rgba(0,0,0,' + (op.value / 100) + ')'; });
+      names.forEach(function (n) { if (!info[n].ribbon) boxes[n].style.background = 'rgba(0,0,0,' + (op.value / 100) + ')'; });
     }
     op.oninput = shade;
     opRow.append(opTop, op);
     side.appendChild(opRow);
+
+    // How big the badges are, against the usual size.
+    var szRow = el('label', 'slider');
+    var szVal = el('strong', '', (D.size || 100) + '%');
+    var szTop = el('span', '', 'Badge size ');
+    szTop.appendChild(szVal);
+    var sz = el('input');
+    sz.type = 'range';
+    sz.min = 50;
+    sz.max = 200;
+    sz.step = 5;
+    sz.value = D.size || 100;
+    function resize() {
+      szVal.textContent = sz.value + '%';
+      L.size = parseInt(sz.value, 10);
+      scale = L.size / 100;
+      placeAll();
+    }
+    sz.oninput = resize;
+    szRow.append(szTop, sz);
+    side.appendChild(szRow);
 
     var save = el('button', 'plain primary', 'Save layout');
     save.onclick = function () {
@@ -375,6 +418,8 @@
       Array.prototype.forEach.call(side.querySelectorAll('input[type=checkbox]'), function (i, k) { i.checked = !!L[names[k]].on; });
       op.value = 78;
       shade();
+      sz.value = 100;
+      resize();
       placeAll();
     };
     side.append(save, reset);

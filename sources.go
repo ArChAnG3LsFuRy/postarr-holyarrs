@@ -477,5 +477,10 @@ func (a *app) checkSources(ctx context.Context) []map[string]any {
 		_, err = a.more.signIn(ctx)
 	}
 	out = append(out, row("TheTVDB", a.more.tvdbKey != "", err))
+	err = nil
+	if omdbKey != "" {
+		_, err = a.omdbAwards(ctx, "tt0111161")
+	}
+	out = append(out, row("OMDb", omdbKey != "", err))
 	return out
 }
