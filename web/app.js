@@ -447,7 +447,10 @@
     else if (!D.plex_on) app.appendChild(el('p', 'note', 'Plex is not set up. To send posters and season posters to Plex as well, add your Plex address and token in the plugin’s settings (Plugins → Postarr → Settings), and add the same address under “Also allow your own server”.'));
     else if (D.plex_tested) app.appendChild(el('p', 'note good', 'Plex answered. It has ' + D.plex_titles + ' movies and shows' + (D.plex_all != null ? ', and ' + D.plex_found + ' of your ' + D.plex_all + ' HolyArrs titles were found there' : '') + '. Nothing was changed.'));
     else app.appendChild(el('p', 'note good', 'Plex is connected: ' + D.plex_titles + ' movies and shows found there. Posters go to Plex too, and with automatic mode on each season gets its own poster.'));
-    var test = el('button', 'plain', 'Test the Plex connection');
+    (D.sources || []).forEach(function (s) {
+      app.appendChild(el('p', 'note' + (s.ok ? ' good' : s.set ? ' bad' : ''), s.name + ': ' + (s.ok ? 'working.' : s.set ? s.note : 'no key set, so it is not used.')));
+    });
+    var test = el('button', 'plain', 'Test Plex and the picture sources');
     test.style.marginBottom = '14px';
     test.onclick = function () { go('auto~plex.html' + location.hash); };
     app.appendChild(test);

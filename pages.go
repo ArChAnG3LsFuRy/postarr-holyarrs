@@ -160,6 +160,9 @@ func (a *app) view(ctx context.Context, name string, args []string) map[string]a
 		hand, auto := a.st.counts()
 		out := map[string]any{"view": "auto", "on": a.st.auto(), "run": a.run(), "hand": hand, "auto": auto,
 			"textless": a.st.textless(), "season_textless": a.st.seasonTextless(), "every": int(a.every / time.Minute), "has_key": a.tmdb.key != "", "plex_on": a.plex.on()}
+		if tested {
+			out["sources"] = a.checkSources(ctx)
+		}
 		if a.plex.on() {
 			// The test button asks Plex afresh; otherwise the last answer will do.
 			err := a.plex.load(ctx, tested)

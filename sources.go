@@ -244,8 +244,11 @@ func (x *extra) signIn(ctx context.Context) (string, error) {
 		} `json:"data"`
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &res) != nil || res.Data.Token == "" {
+	if resp.StatusCode == http.StatusUnauthorized {
 		return "", errors.New("TheTVDB did not accept the API key")
+	}
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &res) != nil || res.Data.Token == "" {
+		return "", fmt.Errorf("TheTVDB's sign-in answered %d", resp.StatusCode)
 	}
 	x.mu.Lock()
 	x.token, x.gotAt = res.Data.Token, time.Now()
@@ -443,4 +446,36 @@ func (a *app) candidates(ctx context.Context, t title, art string) ([]candidate,
 	}
 	a.remember(cs)
 	return cs, nil
+}
+
+// check tries each picture source once, for the test button.
+func (a *app) checkSources(ctx context.Context) []map[string]any {
+	row := func(name string, set bool, err error) map[string]any {
+		m := map[string]any{"name": name, "set": set, "ok": set && err == nil}
+		if set && err != nil {
+			m["note"] = err.Error()
+		}
+		return m
+	}
+	var out []map[string]any
+	var any map[string]json.RawMessage
+	var err error
+	if a.tmdb.key != "" {
+		err = a.tmdb.get(ctx, "/configuration", nil, &any)
+	}
+	out = append(out, row("TMDB", a.tmdb.key != "", err))
+	err = nil
+	if a.more.fanKey != "" {
+		err = a.more.getJSON(ctx, "FanArt.tv", "https://webservice.fanart.tv/v3/movies/603", map[string]string{"api-key": a.more.fanKey}, &any)
+	}
+	out = append(out, row("FanArt.tv", a.more.fanKey != "", err))
+	err = nil
+	if a.more.tvdbKey != "" {
+		a.more.mu.Lock()
+		a.more.token = "" // sign in afresh, so the key itself is what is tested
+		a.more.mu.Unlock()
+		_, err = a.more.signIn(ctx)
+	}
+	out = append(out, row("TheTVDB", a.more.tvdbKey != "", err))
+	return out
 }
