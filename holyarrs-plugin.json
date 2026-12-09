@@ -35,6 +35,10 @@
     { "key": "language", "label": "Poster language", "type": "text", "default": "en", "help": "Two-letter code. Posters in this language are listed first." },
     { "key": "scan_minutes", "label": "Check the library every (minutes)", "type": "number", "default": 30, "help": "With automatic mode on, how often every title is checked for a new file, poster or badge. 5 or more." },
     { "key": "plex_url", "label": "Plex address", "type": "text", "help": "Optional. Like http://plex:32400. Also add it under Also allow your own server." },
-    { "key": "plex_token", "label": "Plex token", "type": "secret", "help": "Optional. Your X-Plex-Token. With both set, posters are sent to Plex too." }
+    { "key": "plex_token", "label": "Plex token", "type": "secret", "help": "Optional. Your X-Plex-Token. With both set, posters are sent to Plex too." },
+    { "key": "emby_url", "label": "Emby address", "type": "text", "help": "Optional. Like http://emby:8096. Also add it under Also allow your own server." },
+    { "key": "emby_api_key", "label": "Emby API key", "type": "secret", "help": "Optional. From Emby: Settings, Advanced, API Keys. With both set, posters, backgrounds and season posters are sent to Emby too." },
+    { "key": "jellyfin_url", "label": "Jellyfin address", "type": "text", "help": "Optional. Like http://jellyfin:8096. Also add it under Also allow your own server." },
+    { "key": "jellyfin_api_key", "label": "Jellyfin API key", "type": "secret", "help": "Optional. From Jellyfin: Dashboard, API Keys. With both set, posters, backgrounds and season posters are sent to Jellyfin too." }
   ]
 }

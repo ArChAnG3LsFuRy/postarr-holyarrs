@@ -177,19 +177,25 @@ type choice struct {
 	// Adopt is set on a poster brought over from the Postarr app. Plex has it
 	// already, so Plex's copy is left as it is until something about it changes.
 	Adopt bool `json:"adopt,omitempty"`
-	// Seasons are the season posters sent to Plex, by season number.
+	// Sent is Sig for the copy of the poster sent to each other media server
+	// (Emby, Jellyfin), by the server's id.
+	Sent map[string]string `json:"sent,omitempty"`
+	// Seasons are the season posters sent to the media servers, by season number.
 	Seasons map[string]seasonPick `json:"seasons,omitempty"`
 }
 
-// seasonPick is one season's poster in Plex. File is "-" when TMDB has none.
+// seasonPick is one season's poster. File is "-" when TMDB has none.
 type seasonPick struct {
 	File string `json:"file,omitempty"`
 	// Hand is set when the owner picked this poster; automatic mode keeps it.
 	Hand bool   `json:"hand,omitempty"`
 	Pref string `json:"pref,omitempty"`
-	Sig  string `json:"sig,omitempty"`
+	// Sig says what the copy in Plex was drawn from.
+	Sig string `json:"sig,omitempty"`
 	// Adopt is set on a season poster brought over from the Postarr app: Plex has it already.
 	Adopt bool `json:"adopt,omitempty"`
+	// Sent is Sig for the copy sent to each other media server, by the server's id.
+	Sent map[string]string `json:"sent,omitempty"`
 }
 
 type store struct {
@@ -285,6 +291,24 @@ func (st *store) choose(titleID int64, art, file string, auto bool, sig, plexSig
 	st.write()
 }
 
+// setSent notes which poster a media server other than Plex now has.
+func (st *store) setSent(titleID int64, server, sig string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	k := strconv.FormatInt(titleID, 10)
+	c := st.s.Choices[k]
+	// A new map each time: the old one may be in a copy someone is reading.
+	sent := map[string]string{server: sig}
+	for s, v := range c.Sent {
+		if s != server {
+			sent[s] = v
+		}
+	}
+	c.Sent = sent
+	st.s.Choices[k] = c
+	st.write()
+}
+
 func (st *store) setPref(titleID int64, pref string) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -301,7 +325,7 @@ func (st *store) release(titleID int64) {
 	defer st.mu.Unlock()
 	k := strconv.FormatInt(titleID, 10)
 	c := st.s.Choices[k]
-	c.Poster, c.Auto, c.Sig, c.Pref, c.PlexSig, c.Adopt = "", false, "", "", "", false
+	c.Poster, c.Auto, c.Sig, c.Pref, c.PlexSig, c.Adopt, c.Sent = "", false, "", "", "", false, nil
 	st.s.Choices[k] = c
 	st.write()
 }

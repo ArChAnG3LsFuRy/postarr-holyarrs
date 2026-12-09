@@ -482,9 +482,32 @@ func textFace(px float64) font.Face {
 	return f
 }
 
-// addBadges draws the badges for q on a poster and returns it as a JPEG.
-// A poster that needs no badge comes back untouched.
-func addBadges(pic []byte, q quality, o layout) ([]byte, error) {
+// posterShape is the part of a picture that a poster tile shows: the middle
+// of it, two wide for every three tall. HolyArrs and Plex both show posters
+// in a tile that shape and trim what sticks out, so a badge has to be placed
+// on what is left or it sits nearer the edge on a wide poster (1000x1426)
+// than on a true one (1000x1500). A picture within a pixel of 2:3 is left whole.
+func posterShape(b image.Rectangle) image.Rectangle {
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return b
+	}
+	if tw := int(math.Round(float64(h) * 2 / 3)); w-tw > 1 { // too wide: trim the sides
+		x := b.Min.X + (w-tw)/2
+		return image.Rect(x, b.Min.Y, x+tw, b.Max.Y)
+	}
+	if th := int(math.Round(float64(w) * 3 / 2)); h-th > 1 { // too tall: trim top and bottom
+		y := b.Min.Y + (h-th)/2
+		return image.Rect(b.Min.X, y, b.Max.X, y+th)
+	}
+	return b
+}
+
+// addBadges draws the badges for q on a picture and returns it as a JPEG.
+// A picture that needs no badge comes back untouched. With poster set, a
+// picture that gets badges is first trimmed to a poster's shape, so the
+// badges sit the same distance from the edges on every title.
+func addBadges(pic []byte, q quality, o layout, poster bool) ([]byte, error) {
 	todo := plan(q, o)
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(pic))
 	if err != nil {
@@ -502,15 +525,20 @@ func addBadges(pic []byte, q quality, o layout) ([]byte, error) {
 	if err != nil {
 		return nil, errors.New("could not read the picture")
 	}
-	w, h := cfg.Width, cfg.Height
+	// from is the part of the picture that is kept.
+	from := src.Bounds()
+	if poster && len(todo) > 0 {
+		from = posterShape(from)
+	}
+	w, h := from.Dx(), from.Dy()
 	if m := max(w, h); m > maxSide {
 		w, h = w*maxSide/m, h*maxSide/m
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	if w == cfg.Width && h == cfg.Height {
-		draw.Draw(dst, dst.Bounds(), src, src.Bounds().Min, draw.Src)
+	if w == from.Dx() && h == from.Dy() {
+		draw.Draw(dst, dst.Bounds(), src, from.Min, draw.Src)
 	} else {
-		draw.CatmullRom.Scale(dst, dst.Bounds(), src, src.Bounds(), draw.Src, nil)
+		draw.CatmullRom.Scale(dst, dst.Bounds(), src, from, draw.Src, nil)
 	}
 
 	// Text is sized from a 1500-pixel poster, as in Postarr, and the box

@@ -1,0 +1,315 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// server is a media server, beside Plex, that finished artwork is sent to:
+// Emby or Jellyfin. Each is found by the address and key the owner gives in
+// the plugin's settings, and is left alone when those are empty.
+//
+// Plex keeps its own code: it also has collections, and posters brought over
+// from the Postarr app that are in it already.
+type server interface {
+	id() string    // "emby", "jellyfin": what its part of the saved state is kept under
+	label() string // "Emby", "Jellyfin": its name in messages
+	on() bool
+	// load reads the server's movies and shows; force asks afresh.
+	load(ctx context.Context, force bool) error
+	// state is for the page: how many titles the server has, or what is wrong.
+	state() (titles int, problem string)
+	// find gives the server's item for a HolyArrs title, or "" when it hasn't got it.
+	find(ctx context.Context, t title) (string, error)
+	// seasons lists a show's seasons: season number -> item.
+	seasons(ctx context.Context, show string) (map[int]string, error)
+	// upload gives an item a new poster or background.
+	upload(ctx context.Context, item, art string, pic []byte) error
+}
+
+// dest is one server that a picture is about to go to, and the item there.
+type dest struct {
+	s    server
+	item string
+}
+
+// serversOn lists the servers that are set up.
+func (a *app) serversOn() []server {
+	var out []server
+	for _, s := range a.servers {
+		if s != nil && s.on() {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// mbServer talks to Emby or Jellyfin. The two grew from one program
+// (MediaBrowser) and still share the calls used here; what differs is how the
+// key is sent and that Emby's calls live under /emby.
+type mbServer struct {
+	kind string // "emby" or "jellyfin"
+	name string
+	base string
+	key  string
+	bad  string // why the address can't work, in words; empty when it can
+	c    *http.Client
+
+	mu      sync.Mutex
+	index   map[string]string // "movie:tmdb:123" or "show:imdb:tt1" -> item id
+	read    time.Time
+	status  string // the last problem, in words; empty when all is well
+	reading bool   // a new list is being read behind the scenes
+}
+
+func newEmby(base, key string) *mbServer     { return newMB("emby", "Emby", base, key) }
+func newJellyfin(base, key string) *mbServer { return newMB("jellyfin", "Jellyfin", base, key) }
+
+func newMB(kind, name, base, key string) *mbServer {
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	if base != "" && !strings.Contains(base, "://") {
+		base = "http://" + base
+	}
+	// An address copied from Emby's own pages may already end in /emby.
+	if kind == "emby" {
+		base = strings.TrimSuffix(base, "/emby")
+	}
+	m := &mbServer{kind: kind, name: name, base: base, key: strings.TrimSpace(key), c: &http.Client{Timeout: 60 * time.Second}}
+	// HolyArrs lets a plugin reach names only, never an address written as numbers.
+	if u, err := url.Parse(base); err == nil && net.ParseIP(u.Hostname()) != nil {
+		m.bad = "the " + name + " address is written as numbers (" + u.Hostname() + "), and HolyArrs only lets a plugin reach a name. Use the server's name instead, like http://" + kind + ":8096, and add the same name and port under Also allow your own server"
+	}
+	return m
+}
+
+func (m *mbServer) id() string    { return m.kind }
+func (m *mbServer) label() string { return m.name }
+func (m *mbServer) on() bool      { return m != nil && m.base != "" && m.key != "" }
+
+func (m *mbServer) do(ctx context.Context, method, path string, body []byte, ctype string, out any) error {
+	if m.bad != "" {
+		return errors.New(m.bad)
+	}
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	prefix := ""
+	if m.kind == "emby" {
+		prefix = "/emby"
+	}
+	req, err := http.NewRequestWithContext(ctx, method, m.base+prefix+path, rd)
+	if err != nil {
+		return errors.New("the " + m.name + " address is not a web address")
+	}
+	// The key goes in a header, never in the address, so it can't end up in a log.
+	if m.kind == "emby" {
+		req.Header.Set("X-Emby-Token", m.key)
+	} else {
+		req.Header.Set("Authorization", `MediaBrowser Client="Postarr for HolyArrs", Device="HolyArrs", DeviceId="postarr-holyarrs", Version="`+version+`", Token="`+m.key+`"`)
+	}
+	req.Header.Set("Accept", "application/json")
+	if ctype != "" {
+		req.Header.Set("Content-Type", ctype)
+	}
+	resp, err := m.c.Do(req)
+	if err != nil {
+		return errors.New("could not reach " + m.name + "; check its address, and that HolyArrs lets this plugin reach it (Plugins, Postarr, Also allow your own server)")
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		return errors.New(m.name + " did not accept the API key")
+	case resp.StatusCode == http.StatusForbidden:
+		return errors.New("the call to " + m.name + " was refused; add its name and port under Also allow your own server (Plugins, Postarr), or check the API key is an administrator's")
+	case resp.StatusCode < 200 || resp.StatusCode > 299:
+		return fmt.Errorf("%s answered %d", m.name, resp.StatusCode)
+	}
+	if out != nil {
+		if err := json.Unmarshal(raw, out); err != nil {
+			// What went wrong, without any of the answer's own text.
+			log.Printf("%s %s: answer of %d bytes (%s) not understood: %v", m.name, path, len(raw), resp.Header.Get("Content-Type"), err)
+			return errors.New("could not read " + m.name + "'s answer")
+		}
+	}
+	return nil
+}
+
+// mbList is a list of items as Emby and Jellyfin both send it.
+type mbList struct {
+	Items []struct {
+		ID          string            `json:"Id"`
+		Type        string            `json:"Type"` // Movie, Series, Season
+		IndexNumber *int              `json:"IndexNumber"`
+		ProviderIDs map[string]string `json:"ProviderIds"`
+	} `json:"Items"`
+	Total int `json:"TotalRecordCount"`
+}
+
+// mbPage is how many items are asked for at a time.
+const mbPage = 500
+
+// load reads every movie and show the server has, with the ids it knows them
+// by. It is kept for a quarter of an hour.
+func (m *mbServer) load(ctx context.Context, force bool) error {
+	m.mu.Lock()
+	fresh := m.index != nil && time.Since(m.read) < 15*time.Minute
+	m.mu.Unlock()
+	if fresh && !force {
+		return nil
+	}
+	idx := map[string]string{}
+	for start := 0; start < 1_000_000; start += mbPage {
+		var l mbList
+		q := "/Items?Recursive=true&IncludeItemTypes=Movie,Series&Fields=ProviderIds&EnableImages=false&EnableUserData=false&StartIndex=" +
+			strconv.Itoa(start) + "&Limit=" + strconv.Itoa(mbPage)
+		if err := m.do(ctx, http.MethodGet, q, nil, "", &l); err != nil {
+			m.note(err)
+			return err
+		}
+		for _, it := range l.Items {
+			kind := "movie"
+			switch it.Type {
+			case "Movie":
+			case "Series":
+				kind = "show"
+			default:
+				continue
+			}
+			// The names are written Tmdb and Imdb, but not by every version alike.
+			for src, v := range it.ProviderIDs {
+				if v = strings.TrimSpace(v); v == "" {
+					continue
+				}
+				switch strings.ToLower(src) {
+				case "tmdb":
+					idx[kind+":tmdb:"+v] = it.ID
+				case "imdb":
+					idx[kind+":imdb:"+v] = it.ID
+				}
+			}
+		}
+		if len(l.Items) < mbPage || (l.Total > 0 && start+len(l.Items) >= l.Total) {
+			break
+		}
+	}
+	m.mu.Lock()
+	m.index, m.read, m.status = idx, time.Now(), ""
+	m.mu.Unlock()
+	return nil
+}
+
+// ready makes sure there is a list of the server's titles to look in: once
+// there is one an old list is used as it is and a new one is read behind the
+// scenes, so a page never waits for a big library.
+func (m *mbServer) ready(ctx context.Context) error {
+	m.mu.Lock()
+	have := m.index != nil
+	stale := time.Since(m.read) >= 15*time.Minute
+	start := have && stale && !m.reading
+	if start {
+		m.reading = true
+	}
+	m.mu.Unlock()
+	if !have {
+		return m.load(ctx, false)
+	}
+	if start {
+		go func() {
+			c, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			_ = m.load(c, true)
+			m.mu.Lock()
+			m.reading = false
+			m.mu.Unlock()
+		}()
+	}
+	return nil
+}
+
+func (m *mbServer) note(err error) {
+	m.mu.Lock()
+	m.status = err.Error()
+	m.mu.Unlock()
+}
+
+func (m *mbServer) state() (titles int, problem string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	seen := map[string]bool{}
+	for _, k := range m.index {
+		seen[k] = true
+	}
+	return len(seen), m.status
+}
+
+func (m *mbServer) find(ctx context.Context, t title) (string, error) {
+	if err := m.ready(ctx); err != nil {
+		return "", err
+	}
+	kind := "movie"
+	if t.Kind != "movie" {
+		kind = "show"
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if t.TMDB > 0 {
+		if k := m.index[kind+":tmdb:"+strconv.FormatInt(t.TMDB, 10)]; k != "" {
+			return k, nil
+		}
+	}
+	if t.IMDb != "" {
+		if k := m.index[kind+":imdb:"+t.IMDb]; k != "" {
+			return k, nil
+		}
+	}
+	return "", nil
+}
+
+func (m *mbServer) seasons(ctx context.Context, show string) (map[int]string, error) {
+	var l mbList
+	if err := m.do(ctx, http.MethodGet, "/Items?ParentId="+url.QueryEscape(show)+"&IncludeItemTypes=Season&EnableImages=false&EnableUserData=false", nil, "", &l); err != nil {
+		return nil, err
+	}
+	out := map[int]string{}
+	for _, it := range l.Items {
+		if it.Type == "Season" && it.IndexNumber != nil {
+			out[*it.IndexNumber] = it.ID
+		}
+	}
+	return out, nil
+}
+
+// upload gives an item a new poster ("Primary") or its first background.
+// Both servers take the picture as base64 text, with its real kind named.
+func (m *mbServer) upload(ctx context.Context, item, art string, pic []byte) error {
+	what := "Primary"
+	if art == "backdrop" {
+		what = "Backdrop/0" // the first background: replaced, not added to
+	}
+	ctype := "image/jpeg"
+	if bytes.HasPrefix(pic, []byte("\x89PNG")) {
+		ctype = "image/png"
+	}
+	body := make([]byte, base64.StdEncoding.EncodedLen(len(pic)))
+	base64.StdEncoding.Encode(body, pic)
+	err := m.do(ctx, http.MethodPost, "/Items/"+url.PathEscape(item)+"/Images/"+what, body, ctype, nil)
+	if err != nil {
+		m.note(err)
+	}
+	return err
+}

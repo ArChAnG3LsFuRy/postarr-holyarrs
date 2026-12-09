@@ -91,3 +91,11 @@ select option { background: #1b1f27; color: #e8eaf0; }
 .acrows .row, .accard .aclists .row { cursor: default; background: var(--bg); }
 .steps { margin: 0 0 12px; padding-left: 20px; font-size: 13px; line-height: 1.5; }
 .steps li { margin-bottom: 6px; }
+.feedhead { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 4px 0 8px; }
+.feedhead h3 { margin: 0; }
+.feedhead .plain { padding: 4px 12px; font-size: 13px; }
+.feed { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 6px 0; margin: 0 0 14px; max-height: 320px; overflow-y: auto; font-size: 13px; }
+.feedline { display: flex; gap: 10px; padding: 3px 14px; color: var(--text); }
+.feedline time { color: var(--dim); flex: none; font-variant-numeric: tabular-nums; min-width: 72px; }
+.feedline.bad span { color: #f3b0b0; }
+.feedline.dim { color: var(--dim); }

@@ -22,7 +22,7 @@ import (
 
 // drawVersion changes when the drawing itself changes, so every poster is
 // drawn again after an update that alters how badges look.
-const drawVersion = "2"
+const drawVersion = "3" // 3: posters are trimmed to 2:3 before badges go on
 
 // signature says everything a finished poster depends on. The same
 // signature means the poster HolyArrs has is still right.
@@ -68,7 +68,14 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 	adopt := art == "poster" && !force && c.Adopt && c.Poster == file
 	toHub := force || art != "poster" || c.Poster != file || c.Sig != sig
 	toPlex := plexKey != "" && !adopt && (force || art != "poster" || c.Poster != file || c.PlexSig != sig)
-	if !toHub && !toPlex {
+	// The other media servers that have the title and not yet this picture.
+	var others []dest
+	for _, s := range a.serversOn() {
+		if item, _ := s.find(ctx, t); item != "" && (force || art != "poster" || c.Poster != file || c.Sent[s.id()] != sig) {
+			others = append(others, dest{s, item})
+		}
+	}
+	if !toHub && !toPlex && len(others) == 0 {
 		return false, nil
 	}
 	// HolyArrs takes pictures up to 4000 pixels a side and 8 MB. TMDB's
@@ -81,7 +88,7 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 	for _, size := range []string{"original", small} {
 		pic, err := a.grab(ctx, size, file, 20<<20)
 		if err == nil {
-			pic, err = addBadges(pic, q, lay)
+			pic, err = addBadges(pic, q, lay, art == "poster")
 		}
 		if err == nil && toHub {
 			// HolyArrs gets a copy small enough for it; Plex gets the full one.
@@ -96,12 +103,13 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		}
 		// Plex comes second and never undoes the first: a poster that could
 		// not be sent to Plex is tried again at the next check.
-		plexSig, where := c.PlexSig, "HolyArrs"
+		plexSig := c.PlexSig
+		var where []string
 		if adopt {
 			plexSig = sig
 		}
-		if !toHub {
-			where = ""
+		if toHub {
+			where = append(where, "HolyArrs")
 		}
 		if toPlex {
 			if err := a.plex.upload(ctx, plexKey, art, pic); err != nil {
@@ -109,16 +117,28 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 				plexSig = ""
 			} else {
 				plexSig = sig
-				where = strings.TrimPrefix(where+" and Plex", " and ")
+				where = append(where, "Plex")
 			}
 		}
 		a.st.choose(t.ID, art, file, auto, sig, plexSig)
+		// The other servers come last and, like Plex, never undo what went
+		// before: one that could not be reached is tried again at the next check.
+		for _, d := range others {
+			if err := d.s.upload(ctx, d.item, art, pic); err != nil {
+				log.Printf("%s: the %s could not be sent to %s: %v", t.Name, art, d.s.label(), err)
+				continue
+			}
+			if art == "poster" {
+				a.st.setSent(t.ID, d.s.id(), sig)
+			}
+			where = append(where, d.s.label())
+		}
 		how := "picked by hand"
 		if auto {
 			how = "picked automatically"
 		}
-		if where != "" {
-			log.Printf("%s: new %s saved to %s (%d KB, %d badges, %s)", t.Name, art, where, len(pic)/1024, len(plan(q, lay)), how)
+		if len(where) > 0 {
+			log.Printf("%s: new %s saved to %s (%d KB, %d badges, %s)", t.Name, art, strings.Join(where, " and "), len(pic)/1024, len(plan(q, lay)), how)
 		}
 		return true, nil
 	}
@@ -178,79 +198,165 @@ func seasonOf(art string) (int, bool) {
 	return n, err == nil && n >= 0
 }
 
-// plexSeasons lists a show's seasons in Plex: season number -> item.
-func (a *app) plexSeasons(ctx context.Context, t title) (map[int]string, error) {
-	if !a.plex.on() || t.Kind == "movie" {
+// plexID is the name Plex goes by where servers are told apart by id.
+const plexID = "plex"
+
+// seasonServers says whether any media server that takes season posters is set up.
+func (a *app) seasonServers() bool {
+	return a.plex.on() || len(a.serversOn()) > 0
+}
+
+// seasonItems lists a show's seasons in every media server that has the
+// show: season number -> server id -> the season's item there. A server that
+// can't be asked right now is left out, unless none could be asked at all.
+func (a *app) seasonItems(ctx context.Context, t title) (map[int]map[string]string, error) {
+	if t.Kind == "movie" {
 		return nil, nil
 	}
-	showKey, err := a.plex.find(ctx, t)
-	if err != nil || showKey == "" {
-		return nil, err
+	out := map[int]map[string]string{}
+	add := func(id string, seasons map[int]string) {
+		for n, item := range seasons {
+			if out[n] == nil {
+				out[n] = map[string]string{}
+			}
+			out[n][id] = item
+		}
 	}
-	return a.plex.seasons(ctx, showKey)
+	var first error
+	asked := 0
+	if a.plex.on() {
+		show, err := a.plex.find(ctx, t)
+		var ss map[int]string
+		if err == nil && show != "" {
+			ss, err = a.plex.seasons(ctx, show)
+		}
+		if err != nil {
+			first = err
+		} else {
+			asked++
+			add(plexID, ss)
+		}
+	}
+	for _, s := range a.serversOn() {
+		show, err := s.find(ctx, t)
+		var ss map[int]string
+		if err == nil && show != "" {
+			ss, err = s.seasons(ctx, show)
+		}
+		if err != nil {
+			if first == nil {
+				first = err
+			}
+			log.Printf("%s: could not read its seasons from %s: %v", t.Name, s.label(), err)
+			continue
+		}
+		asked++
+		add(s.id(), ss)
+	}
+	if asked == 0 && first != nil {
+		return nil, first
+	}
+	return out, nil
 }
 
 // sendSeason draws one season's poster with the show's badges and gives it
-// to Plex. It does nothing when Plex already has exactly this, unless forced.
-func (a *app) sendSeason(ctx context.Context, t title, n int, key string, p seasonPick, force bool) (bool, error) {
+// to each media server that has the season (items: server id -> item). It
+// does nothing for a server that already has exactly this, unless forced.
+func (a *app) sendSeason(ctx context.Context, t title, n int, items map[string]string, p seasonPick, force bool) (bool, error) {
 	lay := a.st.layout()
 	var q quality
 	if lay.any() {
 		q = a.quality(ctx, t)
 	}
 	sig := signature(p.File, q, lay)
-	if p.Adopt && !force {
+	plexKey := items[plexID]
+	toPlex := plexKey != ""
+	switch {
+	case !toPlex:
+	case p.Adopt && !force:
 		// Brought over from the Postarr app: Plex has this season poster already.
 		p.Sig, p.Adopt = sig, false
 		a.st.setSeason(t.ID, n, p)
+		toPlex = false
+	case p.Sig == sig && !force:
+		toPlex = false
+	}
+	var others []dest
+	for _, s := range a.serversOn() {
+		if item := items[s.id()]; item != "" && (force || p.Sent[s.id()] != sig) {
+			others = append(others, dest{s, item})
+		}
+	}
+	if !toPlex && len(others) == 0 {
 		return false, nil
 	}
-	if p.Sig == sig && !force {
-		return false, nil
-	}
-	p.Adopt = false
 	pic, err := a.grab(ctx, "original", p.File, 20<<20)
 	if err == nil {
-		pic, err = addBadges(pic, q, lay)
-	}
-	if err == nil {
-		err = a.plex.upload(ctx, key, "poster", pic)
+		pic, err = addBadges(pic, q, lay, true)
 	}
 	if err != nil {
 		return false, fmt.Errorf("season %d: %w", n, err)
 	}
-	p.Sig = sig
-	a.st.setSeason(t.ID, n, p)
-	return true, nil
+	sent := false
+	if toPlex {
+		if err := a.plex.upload(ctx, plexKey, "poster", pic); err != nil {
+			return false, fmt.Errorf("season %d: %w", n, err)
+		}
+		p.Sig, p.Adopt = sig, false
+		sent = true
+	}
+	for _, d := range others {
+		if err := d.s.upload(ctx, d.item, "poster", pic); err != nil {
+			log.Printf("%s: the season %d poster could not be sent to %s: %v", t.Name, n, d.s.label(), err)
+			continue
+		}
+		// A new map each time: the old one is shared with the store.
+		now := map[string]string{d.s.id(): sig}
+		for k, v := range p.Sent {
+			if k != d.s.id() {
+				now[k] = v
+			}
+		}
+		p.Sent = now
+		sent = true
+	}
+	if sent {
+		a.st.setSeason(t.ID, n, p)
+	}
+	return sent, nil
 }
 
 // drawSeason saves one season poster the owner (or, with auto, Postarr) chose.
 func (a *app) drawSeason(ctx context.Context, t title, n int, file string, auto bool) error {
-	seasons, err := a.plexSeasons(ctx, t)
+	seasons, err := a.seasonItems(ctx, t)
 	if err != nil {
 		return err
 	}
-	key := seasons[n]
-	if key == "" {
-		return errors.New("Plex has no such season of this show")
+	items := seasons[n]
+	if len(items) == 0 {
+		return errors.New("no media server has that season of this show")
 	}
-	_, err = a.sendSeason(ctx, t, n, key, seasonPick{File: file, Hand: !auto, Pref: a.seasonPref()}, true)
+	sent, err := a.sendSeason(ctx, t, n, items, seasonPick{File: file, Hand: !auto, Pref: a.seasonPref()}, true)
+	if err == nil && !sent {
+		err = fmt.Errorf("season %d: the poster could not be sent to any media server", n)
+	}
 	if err == nil {
-		log.Printf("%s: season %d poster sent to Plex", t.Name, n)
+		log.Printf("%s: season %d poster sent", t.Name, n)
 	}
 	return err
 }
 
-// syncSeasons gives each of a show's seasons in Plex its own poster, with
-// the show's badges. HolyArrs has no season posters, so these go to Plex only.
+// syncSeasons gives each of a show's seasons its own poster, with the show's
+// badges, in every media server that has the season. HolyArrs has no season
+// posters, so these go to the media servers only.
 // Season posters picked by hand are kept, and only redrawn when badges change.
 // With pick unset (automatic mode off) no season gets a new poster chosen;
 // the ones already sent are only kept in step with the badges.
 func (a *app) syncSeasons(ctx context.Context, t title, pick bool) (int, error) {
-	if t.TMDB == 0 || (!pick && len(a.st.chosen(t.ID).Seasons) == 0) {
+	if t.TMDB == 0 || !a.seasonServers() || (!pick && len(a.st.chosen(t.ID).Seasons) == 0) {
 		return 0, nil
 	}
-	seasons, err := a.plexSeasons(ctx, t)
+	seasons, err := a.seasonItems(ctx, t)
 	if err != nil || len(seasons) == 0 {
 		return 0, err
 	}
@@ -284,7 +390,11 @@ func (a *app) syncSeasons(ctx context.Context, t title, pick bool) (int, error) 
 		}
 	}
 	if done > 0 {
-		log.Printf("%s: %d season posters sent to Plex", t.Name, done)
+		to := "the media servers"
+		if len(a.serversOn()) == 0 {
+			to = "Plex"
+		}
+		log.Printf("%s: %d season posters sent to %s", t.Name, done, to)
 	}
 	return done, nil
 }
@@ -350,6 +460,7 @@ type runState struct {
 	Changed int       `json:"changed"`
 	Failed  int       `json:"failed"`
 	Last    string    `json:"last,omitempty"` // the last problem, in words
+	Now     string    `json:"now,omitempty"`  // the title being looked at
 	Ended   time.Time `json:"ended"`
 }
 
@@ -400,6 +511,11 @@ func (a *app) sync(ctx context.Context, only map[int64]bool) {
 		// A full look starts from what Plex has now, so new arrivals are found.
 		_ = a.plex.load(ctx, true)
 	}
+	if only == nil {
+		for _, s := range a.serversOn() {
+			_ = s.load(ctx, true)
+		}
+	}
 	ts, err := a.hub.titles(ctx)
 	if err != nil {
 		a.mu.Lock()
@@ -421,10 +537,21 @@ func (a *app) sync(ctx context.Context, only map[int64]bool) {
 	a.mu.Lock()
 	a.state.Total = len(todo)
 	a.mu.Unlock()
+	if only == nil {
+		log.Printf("library check started: %d titles to look at", len(todo))
+	}
+	defer func() {
+		a.mu.Lock()
+		a.state.Now = ""
+		a.mu.Unlock()
+	}()
 	for _, t := range todo {
 		if ctx.Err() != nil {
 			return
 		}
+		a.mu.Lock()
+		a.state.Now = t.Name
+		a.mu.Unlock()
 		c, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		changed, err := a.syncOne(c, t, auto)
 		cancel()

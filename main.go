@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -20,6 +21,7 @@ const version = "0.1.0"
 
 func main() {
 	log.SetFlags(0)
+	log.SetOutput(io.MultiWriter(os.Stderr, activity)) // and to the Automatic page's feed
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 
@@ -38,6 +40,10 @@ func main() {
 		ctx:  ctx, pending: map[int64]bool{}, qcache: map[int64]qEntry{},
 		more: newExtra(os.Getenv("HOLYARRS_PLUGIN_SETTING_FANART_API_KEY"), os.Getenv("HOLYARRS_PLUGIN_SETTING_TVDB_API_KEY")),
 		plex: newPlex(os.Getenv("HOLYARRS_PLUGIN_SETTING_PLEX_URL"), os.Getenv("HOLYARRS_PLUGIN_SETTING_PLEX_TOKEN")),
+		servers: []server{
+			newEmby(os.Getenv("HOLYARRS_PLUGIN_SETTING_EMBY_URL"), os.Getenv("HOLYARRS_PLUGIN_SETTING_EMBY_API_KEY")),
+			newJellyfin(os.Getenv("HOLYARRS_PLUGIN_SETTING_JELLYFIN_URL"), os.Getenv("HOLYARRS_PLUGIN_SETTING_JELLYFIN_API_KEY")),
+		},
 	}
 	// Scan interval in minutes: 30 unless the owner set another, never under 5.
 	mins := 30
@@ -54,6 +60,14 @@ func main() {
 			defer cancel()
 			_ = app.plex.load(c, false)
 		}()
+	}
+	for _, s := range app.serversOn() {
+		log.Printf("%s is set up: posters are sent there too", s.label())
+		go func(s server) {
+			c, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			_ = s.load(c, false)
+		}(s)
 	}
 	if app.tmdb.key == "" {
 		log.Print("no TMDB API key yet: add one in the plugin's settings to see posters")
@@ -103,6 +117,7 @@ type app struct {
 	pending map[int64]bool
 	qcache  map[int64]qEntry
 	plex    *plex
+	servers []server // Emby and Jellyfin, each used only when it is set up
 }
 
 func (a *app) keepDeclared(ctx context.Context) {

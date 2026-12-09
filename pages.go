@@ -31,6 +31,7 @@ import (
 //	wait~<job>~<n>.html                     a save that is still going
 //	textless~<0|1>~<title>.html             posters without words first, or not
 //	auto.html, auto~on|off|run.html         automatic mode
+//	auto~r<n>.html                          the same, reloaded while a check runs
 //	release~<title>.html                    let automatic mode pick this one
 //	badges.html                             where the badges go
 //	layout~<the new layout>.html            save that, then show it
@@ -187,6 +188,32 @@ func (a *app) view(ctx context.Context, name string, args []string) map[string]a
 		} else if tested {
 			out["plex_problem"] = "Fill in both the Plex address and the Plex token in the plugin's settings first."
 		}
+		// Emby and Jellyfin: one row each that is set up, with how it is doing.
+		var rows []map[string]any
+		for _, s := range a.serversOn() {
+			err := s.load(ctx, tested)
+			n, problem := s.state()
+			row := map[string]any{"name": s.label(), "titles": n, "problem": problem}
+			if tested && err == nil {
+				row["tested"] = true
+				if ts, terr := a.hub.titles(ctx); terr == nil {
+					all, found := 0, 0
+					for _, t := range ts {
+						if t.Kind != "movie" && t.Kind != "show" {
+							continue
+						}
+						all++
+						if k, _ := s.find(ctx, t); k != "" {
+							found++
+						}
+					}
+					row["all"], row["found"] = all, found
+				}
+			}
+			rows = append(rows, row)
+		}
+		out["servers"] = rows
+		out["feed"] = activity.recent(60)
 		return out
 
 	case "release":
@@ -371,11 +398,11 @@ func (a *app) pickView(ctx context.Context, id int64, art, saved, problem string
 		out["error"] = "This title has no TMDB match in HolyArrs, so there is nothing to choose from."
 		return out
 	}
-	// A show's seasons, as Plex has them, each get a tab of their own.
-	if t.Kind != "movie" && a.plex.on() {
-		// Plex gets a few seconds; the page must not be held up by it.
+	// A show's seasons, as the media servers have them, each get a tab of their own.
+	if t.Kind != "movie" && a.seasonServers() {
+		// The servers get a few seconds; the page must not be held up by them.
 		pc, stop := context.WithTimeout(ctx, 4*time.Second)
-		ss, err := a.plexSeasons(pc, t)
+		ss, err := a.seasonItems(pc, t)
 		stop()
 		if err == nil {
 			nums := make([]int, 0, len(ss))
@@ -385,12 +412,12 @@ func (a *app) pickView(ctx context.Context, id int64, art, saved, problem string
 			sort.Ints(nums)
 			out["seasons"] = nums
 		} else if isSeason {
-			out["error"] = "Plex did not answer in time. Try again in a moment. (" + err.Error() + ")"
+			out["error"] = "Your media server did not answer in time. Try again in a moment. (" + err.Error() + ")"
 			return out
 		}
 	}
-	if isSeason && !a.plex.on() {
-		out["error"] = "Season posters go to Plex only. Add your Plex address and token in the plugin's settings first."
+	if isSeason && !a.seasonServers() {
+		out["error"] = "Season posters go to your media server (Plex, Emby or Jellyfin), not to HolyArrs. Add its address and key in the plugin's settings first."
 		return out
 	}
 	cs, err := a.candidates(ctx, t, art)
@@ -773,7 +800,7 @@ func (a *app) startCollJob(coll, art, file string) (string, *applyJob) {
 		pic, err := a.tmdb.picture(ctx, "original", file, 20<<20)
 		if err == nil {
 			// No badges on a collection; this only keeps the picture inside Plex's limits.
-			pic, err = addBadges(pic, quality{}, layout{})
+			pic, err = addBadges(pic, quality{}, layout{}, false)
 		}
 		if err == nil {
 			err = a.plex.upload(ctx, coll, art, pic)

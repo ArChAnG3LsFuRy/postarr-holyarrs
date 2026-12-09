@@ -128,9 +128,9 @@
     }
     app.appendChild(head);
     if (D.error) app.appendChild(el('p', 'note bad', D.error));
-    if (D.saved && isSeason) app.appendChild(el('p', 'note good', 'Saved. Plex now uses this poster for ' + seasonName + ' of ' + (t.name || 'this show') + '.'));
+    if (D.saved && isSeason) app.appendChild(el('p', 'note good', 'Saved. Your media server now uses this poster for ' + seasonName + ' of ' + (t.name || 'this show') + '.'));
     else if (D.saved) app.appendChild(el('p', 'note good', 'Saved. HolyArrs now uses this ' + (D.art === 'backdrop' ? 'background' : 'poster') + ' for ' + (t.name || 'this title') + '.'));
-    if (isSeason && !D.error) app.appendChild(el('p', 'note', 'Season posters are sent to Plex. HolyArrs itself has no season posters.'));
+    if (isSeason && !D.error) app.appendChild(el('p', 'note', 'Season posters are sent to your media server (Plex, Emby or Jellyfin). HolyArrs itself has no season posters.'));
     if (isSeason && D.auto_on && D.current) {
       var sh = el('p', 'note');
       sh.textContent = D.by_hand ? 'You picked this season poster by hand, so automatic mode leaves it alone. ' : "Automatic mode picks this season's poster. Pick one yourself to keep it. ";
@@ -271,7 +271,8 @@
     if (job.running) {
       var pct = job.total ? ' (' + job.done + ' of ' + job.total + ')' : '';
       top.appendChild(el('p', 'note good', (job.apply ? 'Updating Plex: ' : 'Preview: ') + (job.phase || 'working') + pct + '…'));
-      setTimeout(function () { location.replace('acoll.html' + location.hash); }, 3000);
+      // A new name each time, or the browser treats it as the same page and fetches nothing.
+      setTimeout(function () { location.replace('acoll~r' + Date.now() + '.html' + location.hash); }, 3000);
     }
     if (job.err) top.appendChild(el('p', 'note bad', 'It stopped: ' + job.err));
     (job.notes || []).forEach(function (t) { top.appendChild(el('p', 'note bad', t)); });
@@ -642,20 +643,45 @@
     app.appendChild(sl);
 
     var lines = [];
-    if (r.running) lines.push('Working: ' + (r.done || 0) + ' of ' + (r.total || 0) + ' titles checked, ' + (r.changed || 0) + ' posters changed so far.');
+    if (r.running) lines.push('Working: ' + (r.done || 0) + ' of ' + (r.total || 0) + ' titles checked, ' + (r.changed || 0) + ' posters changed so far' + (r.failed ? ', ' + r.failed + ' could not be done' : '') + '.' + (r.now ? ' Now on: ' + r.now + '.' : ''));
     else if (r.total) lines.push('Last check: ' + r.total + ' titles, ' + (r.changed || 0) + ' posters changed' + (r.failed ? ', ' + r.failed + ' could not be done' : '') + '.');
     else lines.push('No check has run since the plugin started.');
     lines.push(D.auto + ' poster' + (D.auto === 1 ? '' : 's') + ' picked automatically, ' + D.hand + ' picked by hand.');
     lines.forEach(function (l) { app.appendChild(el('p', 'note', l)); });
-    app.appendChild(el('h3', '', 'Plex'));
+
+    // What the plugin has been doing, newest first. While a check runs the
+    // page reloads itself every few seconds, so this follows along.
+    var fh = el('div', 'feedhead');
+    fh.appendChild(el('h3', '', 'Activity' + (r.running ? ' (live)' : '')));
+    var fr = el('button', 'plain', 'Refresh');
+    fr.onclick = function () { reload(); };
+    fh.appendChild(fr);
+    app.appendChild(fh);
+    var feed = el('div', 'feed');
+    var fl = D.feed || [];
+    if (!fl.length) feed.appendChild(el('div', 'feedline dim', 'Nothing yet since the plugin started.'));
+    fl.forEach(function (f) {
+      var d = new Date(f.at);
+      var row = el('div', 'feedline' + (/could not|problem|not understood|failed|error/i.test(f.text) ? ' bad' : ''));
+      row.appendChild(el('time', '', isNaN(d) ? '' : d.toLocaleTimeString()));
+      row.appendChild(el('span', '', f.text));
+      feed.appendChild(row);
+    });
+    app.appendChild(feed);
+    app.appendChild(el('h3', '', 'Media servers'));
     if (D.plex_problem) app.appendChild(el('p', 'note bad', 'Plex: ' + D.plex_problem));
     else if (!D.plex_on) app.appendChild(el('p', 'note', 'Plex is not set up. To send posters and season posters to Plex as well, add your Plex address and token in the plugin’s settings (Plugins → Postarr → Settings), and add the same address under “Also allow your own server”.'));
     else if (D.plex_tested) app.appendChild(el('p', 'note good', 'Plex answered. It has ' + D.plex_titles + ' movies and shows' + (D.plex_all != null ? ', and ' + D.plex_found + ' of your ' + D.plex_all + ' HolyArrs titles were found there' : '') + '. Nothing was changed.'));
     else app.appendChild(el('p', 'note good', 'Plex is connected: ' + D.plex_titles + ' movies and shows found there. Posters go to Plex too, and with automatic mode on each season gets its own poster.'));
+    (D.servers || []).forEach(function (s) {
+      if (s.problem) app.appendChild(el('p', 'note bad', s.name + ': ' + s.problem));
+      else if (s.tested) app.appendChild(el('p', 'note good', s.name + ' answered. It has ' + s.titles + ' movies and shows' + (s.all != null ? ', and ' + s.found + ' of your ' + s.all + ' HolyArrs titles were found there' : '') + '. Nothing was changed.'));
+      else app.appendChild(el('p', 'note good', s.name + ' is connected: ' + s.titles + ' movies and shows found there. Posters, backgrounds and season posters go to ' + s.name + ' too.'));
+    });
     (D.sources || []).forEach(function (s) {
       app.appendChild(el('p', 'note' + (s.ok ? ' good' : s.set ? ' bad' : ''), s.name + ': ' + (s.ok ? 'working.' : s.set ? s.note : 'no key set, so it is not used.')));
     });
-    var test = el('button', 'plain', 'Test Plex and the picture sources');
+    var test = el('button', 'plain', 'Test the media servers and the picture sources');
     test.style.marginBottom = '14px';
     test.onclick = function () { go('auto~plex.html' + location.hash); };
     app.appendChild(test);
@@ -665,7 +691,17 @@
     imp.onclick = function () { go('import.html' + location.hash); };
     app.appendChild(imp);
     if (r.last) app.appendChild(el('p', 'note bad', 'Latest problem: ' + r.last));
-    if (r.running) setTimeout(function () { location.replace('auto.html' + location.hash); }, 3000);
+    // Reload under a new name each time: opening the very address the page is
+    // already on, # part included, only jumps within it and fetches nothing.
+    // The scroll position rides along after the #.
+    function reload() {
+      var p = new URLSearchParams(location.hash.slice(1));
+      p.set('y', String(Math.round(window.scrollY || 0)));
+      location.replace('auto~r' + Date.now() + '.html#' + p.toString());
+    }
+    var y = parseInt(new URLSearchParams(location.hash.slice(1)).get('y'), 10);
+    if (y > 0 && /auto~r\d+\.html$/.test(location.pathname)) window.scrollTo(0, y);
+    if (r.running) setTimeout(reload, 3000);
   }
 
   function importer() {

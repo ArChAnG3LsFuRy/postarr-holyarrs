@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -96,7 +97,7 @@ func TestBadges(t *testing.T) {
 	_ = jpeg.Encode(&in, src, nil)
 	l := defaultLayout()
 	l.Audio.On, l.IMDb.On, l.RT.On, l.Metacritic.On, l.Letterboxd.On, l.TMDB.On = true, true, true, true, true, true
-	out, err := addBadges(in.Bytes(), sampleQuality, l)
+	out, err := addBadges(in.Bytes(), sampleQuality, l, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +109,7 @@ func TestBadges(t *testing.T) {
 		_ = os.WriteFile(p, out, 0o644)
 	}
 	// No file, no badge: the picture is left alone.
-	same, _ := addBadges(in.Bytes(), quality{}, l)
+	same, _ := addBadges(in.Bytes(), quality{}, l, true)
 	if !bytes.Equal(same, in.Bytes()) {
 		t.Fatal("a poster with no known quality was changed")
 	}
@@ -146,13 +147,103 @@ func TestOversized(t *testing.T) {
 	src := image.NewRGBA(image.Rect(0, 0, 3000, 4500))
 	var in bytes.Buffer
 	_ = jpeg.Encode(&in, src, nil)
-	out, err := addBadges(in.Bytes(), quality{}, defaultLayout())
+	out, err := addBadges(in.Bytes(), quality{}, defaultLayout(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg, _, _ := image.DecodeConfig(bytes.NewReader(out))
 	if cfg.Width != 2000 || cfg.Height != 3000 {
 		t.Fatalf("an oversized picture came back %dx%d", cfg.Width, cfg.Height)
+	}
+}
+
+// Posters come in more than one shape, and a poster tile trims what does not
+// fit 2:3. Badges go on after the trimming, so they sit the same distance
+// from the edges whatever shape the poster came in.
+func TestPosterShape(t *testing.T) {
+	for _, c := range []struct{ w, h, wantW, wantH int }{
+		{1000, 1500, 1000, 1500}, // a true poster
+		{2000, 3001, 2000, 3001}, // within a pixel: left whole
+		{1000, 1426, 951, 1426},  // TMDB's other size: the sides go
+		{680, 1000, 667, 1000},   // TheTVDB's
+		{1000, 1600, 1000, 1500}, // too tall: top and bottom go
+	} {
+		got := posterShape(image.Rect(0, 0, c.w, c.h))
+		if got.Dx() != c.wantW || got.Dy() != c.wantH {
+			t.Fatalf("%dx%d became %dx%d", c.w, c.h, got.Dx(), got.Dy())
+		}
+		// What is trimmed comes off both sides alike.
+		if l, r := got.Min.X, c.w-got.Max.X; l-r > 1 || r-l > 1 {
+			t.Fatalf("%dx%d lost %d on the left and %d on the right", c.w, c.h, l, r)
+		}
+		if top, bot := got.Min.Y, c.h-got.Max.Y; top-bot > 1 || bot-top > 1 {
+			t.Fatalf("%dx%d lost %d at the top and %d at the bottom", c.w, c.h, top, bot)
+		}
+	}
+
+	lay := defaultLayout()
+	lay.Resolution = badgeCfg{On: true, X: 0.0512, Y: 0.0521}
+	q := quality{Resolution: 1080}
+	white := func(w, h int) []byte {
+		im := image.NewRGBA(image.Rect(0, 0, w, h))
+		for i := range im.Pix {
+			im.Pix[i] = 255
+		}
+		var b bytes.Buffer
+		_ = jpeg.Encode(&b, im, &jpeg.Options{Quality: 95})
+		return b.Bytes()
+	}
+	// edge is how far in the badge's dark box starts, as a part of the width.
+	edge := func(pic []byte) (w, h int, at float64) {
+		im, _, err := image.Decode(bytes.NewReader(pic))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := im.Bounds()
+		y := int(0.0521 * float64(b.Dy()))
+		for x := 0; x < b.Dx(); x++ {
+			if r, _, _, _ := im.At(x, y).RGBA(); r>>8 < 128 {
+				return b.Dx(), b.Dy(), float64(x) / float64(b.Dx())
+			}
+		}
+		t.Fatalf("no badge found on a %dx%d poster", b.Dx(), b.Dy())
+		return
+	}
+	var first float64
+	for i, size := range [][2]int{{600, 900}, {1000, 1426}, {680, 1000}, {1000, 1600}, {2000, 3000}} {
+		out, err := addBadges(white(size[0], size[1]), q, lay, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, h, at := edge(out)
+		if d := w*3 - h*2; d > 3 || d < -3 {
+			t.Fatalf("a %dx%d poster came back %dx%d, not 2:3", size[0], size[1], w, h)
+		}
+		if i == 0 {
+			first = at
+		} else if d := at - first; d > 0.004 || d < -0.004 {
+			t.Fatalf("the badge starts %.4f in on a %dx%d poster and %.4f in on a 600x900 one", at, size[0], size[1], first)
+		}
+		if p := os.Getenv("POSTARR_TEST_SHAPES"); p != "" {
+			_ = os.WriteFile(p+"-"+strconv.Itoa(size[0])+"x"+strconv.Itoa(size[1])+".jpg", out, 0o644)
+		}
+	}
+	if d := first - 0.0512; d > 0.004 || d < -0.004 {
+		t.Fatalf("the badge starts %.4f in, not 0.0512", first)
+	}
+
+	// A background keeps its shape, badges or not, and so does a poster with
+	// no badges to draw.
+	wide, err := addBadges(white(1920, 1080), q, lay, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg, _, _ := image.DecodeConfig(bytes.NewReader(wide)); cfg.Width != 1920 || cfg.Height != 1080 {
+		t.Fatalf("a background came back %dx%d", cfg.Width, cfg.Height)
+	}
+	in := white(1000, 1426)
+	if same, _ := addBadges(in, quality{}, lay, true); !bytes.Equal(same, in) {
+		t.Fatal("a poster with no badges was changed")
 	}
 }
 
@@ -340,7 +431,7 @@ func TestMoreBadges(t *testing.T) {
 	im := image.NewRGBA(image.Rect(0, 0, 600, 900))
 	var buf bytes.Buffer
 	_ = jpeg.Encode(&buf, im, nil)
-	if _, err := addBadges(buf.Bytes(), sampleQuality, all); err != nil {
+	if _, err := addBadges(buf.Bytes(), sampleQuality, all, true); err != nil {
 		t.Fatal(err)
 	}
 	if editionOf("Blade.Runner.1982.The.Final.Cut.2160p") != "final" || sourceOf("2160p_web") != "WEB" || ratingBadge("TV-MA") == "" {
@@ -587,5 +678,277 @@ func TestAdoptedPosterLeavesPlexAlone(t *testing.T) {
 	}
 	if len(toHub) != 2 || len(toPlex) != 1 || toPlex[0] != "/library/metadata/11/posters" {
 		t.Fatalf("a poster picked here: hub %v plex %v", toHub, toPlex)
+	}
+}
+
+// fakeMB stands in for an Emby or Jellyfin server: one movie and one show
+// that share a TMDB number, the show's seasons, and picture uploads, which
+// it notes down. It answers only a request that carries the key the way the
+// real server of that kind wants it.
+func fakeMB(kind string, uploads *[]string) *httptest.Server {
+	prefix := ""
+	if kind == "emby" {
+		prefix = "/emby"
+	}
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ok := r.Header.Get("X-Emby-Token") == "key"
+		if kind == "jellyfin" {
+			auth := r.Header.Get("Authorization")
+			ok = strings.HasPrefix(auth, "MediaBrowser ") && strings.Contains(auth, `Token="key"`)
+		}
+		if !ok {
+			w.WriteHeader(401)
+			return
+		}
+		if r.URL.RawQuery != "" && strings.Contains(r.URL.RawQuery, "key") {
+			w.WriteHeader(400) // the key must never travel in the address
+			return
+		}
+		if !strings.HasPrefix(r.URL.Path, prefix+"/") {
+			w.WriteHeader(404)
+			return
+		}
+		path, q := strings.TrimPrefix(r.URL.Path, prefix), r.URL.Query()
+		switch {
+		case path == "/Items" && q.Get("ParentId") == "s1":
+			_, _ = io.WriteString(w, `{"Items":[{"Id":"s1a","Type":"Season","IndexNumber":1},{"Id":"s1b","Type":"Season","IndexNumber":0},{"Id":"odd","Type":"Season"}]}`)
+		case path == "/Items" && q.Get("Recursive") == "true":
+			if q.Get("StartIndex") != "0" {
+				_, _ = io.WriteString(w, `{"Items":[],"TotalRecordCount":3}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"Items":[{"Id":"m1","Type":"Movie","ProviderIds":{"Tmdb":"603","Imdb":"tt1"}},{"Id":"s1","Type":"Series","ProviderIds":{"tmdb":"603","Tvdb":"9"}},{"Id":"b1","Type":"BoxSet","ProviderIds":{"Tmdb":"77"}}],"TotalRecordCount":3}`)
+		case r.Method == "POST" && strings.HasPrefix(path, "/Items/"):
+			b, _ := io.ReadAll(r.Body)
+			raw, err := base64.StdEncoding.DecodeString(string(b))
+			if err != nil {
+				w.WriteHeader(400) // both servers want the picture as base64 text
+				return
+			}
+			*uploads = append(*uploads, path+" "+r.Header.Get("Content-Type")+" "+strconv.Itoa(len(raw)))
+			w.WriteHeader(204)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+}
+
+// Emby and Jellyfin take the same calls; how the key is sent, and Emby's
+// /emby in front of every call, are what differ.
+func TestEmbyAndJellyfin(t *testing.T) {
+	ctx := context.Background()
+	for _, kind := range []string{"emby", "jellyfin"} {
+		var got []string
+		srv := fakeMB(kind, &got)
+		mk := newEmby
+		if kind == "jellyfin" {
+			mk = newJellyfin
+		}
+		// The test server lives at a numbered address, which the real thing refuses.
+		if mk(srv.URL, "key").load(ctx, true) == nil {
+			t.Fatalf("%s: a numbered address should be refused", kind)
+		}
+		m := mk(srv.URL+"/", " key ")
+		m.bad = ""
+		if m.id() != kind || !m.on() {
+			t.Fatalf("%s: id %q on %v", kind, m.id(), m.on())
+		}
+		// The same TMDB number is a movie and a show: each finds its own.
+		if k, err := m.find(ctx, title{Kind: "movie", TMDB: 603}); err != nil || k != "m1" {
+			t.Fatalf("%s movie: %q %v", kind, k, err)
+		}
+		if k, _ := m.find(ctx, title{Kind: "show", TMDB: 603}); k != "s1" {
+			t.Fatalf("%s show: %q", kind, k)
+		}
+		if k, _ := m.find(ctx, title{Kind: "movie", IMDb: "tt1"}); k != "m1" {
+			t.Fatalf("%s by imdb: %q", kind, k)
+		}
+		if k, _ := m.find(ctx, title{Kind: "movie", TMDB: 77}); k != "" {
+			t.Fatalf("%s: a collection was taken for a movie: %q", kind, k)
+		}
+		ss, err := m.seasons(ctx, "s1")
+		if err != nil || len(ss) != 2 || ss[1] != "s1a" || ss[0] != "s1b" {
+			t.Fatalf("%s seasons: %v %v", kind, ss, err)
+		}
+		if err := m.upload(ctx, "m1", "poster", []byte("\xff\xd8jpeg")); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.upload(ctx, "s1a", "backdrop", []byte("\x89PNGdata")); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 || got[0] != "/Items/m1/Images/Primary image/jpeg 6" || got[1] != "/Items/s1a/Images/Backdrop/0 image/png 8" {
+			t.Fatalf("%s uploads: %v", kind, got)
+		}
+		if n, problem := m.state(); n != 2 || problem != "" {
+			t.Fatalf("%s state: %d %q", kind, n, problem)
+		}
+		wrong := mk(srv.URL, "wrong")
+		wrong.bad = ""
+		if err := wrong.load(ctx, true); err == nil || !strings.Contains(err.Error(), "API key") {
+			t.Fatalf("%s, a wrong key: %v", kind, err)
+		}
+		if mk("", "key").on() || mk("x", "").on() {
+			t.Fatalf("%s counted as set up with half its settings", kind)
+		}
+		srv.Close()
+	}
+	// An Emby address copied with /emby on the end still works.
+	if m := newEmby("http://emby:8096/emby/", "k"); m.base != "http://emby:8096" {
+		t.Fatalf("emby address: %q", m.base)
+	}
+}
+
+// A poster goes to every media server that has the title, once; each server
+// is remembered on its own, and a season poster follows the same rule.
+func TestPostersGoToEveryServer(t *testing.T) {
+	var toHub int
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/artwork") {
+			toHub++
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer hubSrv.Close()
+	var toPlex, toJelly, toEmby []string
+	plexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/library/sections":
+			_, _ = io.WriteString(w, `{"MediaContainer":{"Directory":[{"key":"1","type":"movie"}]}}`)
+		case r.URL.Path == "/library/sections/1/all":
+			_, _ = io.WriteString(w, `{"MediaContainer":{"Metadata":[{"ratingKey":"10","type":"movie","Guid":[{"id":"tmdb://603"}]}]}}`)
+		case r.Method == "POST" || r.Method == "PUT":
+			toPlex = append(toPlex, r.URL.Path)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer plexSrv.Close()
+	jellySrv, embySrv := fakeMB("jellyfin", &toJelly), fakeMB("emby", &toEmby)
+	defer jellySrv.Close()
+	defer embySrv.Close()
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 600, 900)), nil); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	jelly, emby := newJellyfin(jellySrv.URL, "key"), newEmby(embySrv.URL, "key")
+	jelly.bad, emby.bad = "", ""
+	a := &app{tmdb: newTMDB("k", ""), jobs: map[string]*applyJob{}, st: openStore(dir), data: dir, hub: newHub(hubSrv.URL, "x"), ctx: context.Background(),
+		pending: map[int64]bool{}, qcache: map[int64]qEntry{}, plex: newPlex(plexSrv.URL, "tok"), more: newExtra("", ""),
+		servers: []server{emby, newJellyfin("", ""), jelly}} // the middle one is not set up, and is passed over
+	a.plex.bad = ""
+	a.tmdb.c = &http.Client{Transport: fakePictures{buf.Bytes()}}
+	a.st.setLayout(layout{}) // no badges, so nothing else is asked
+	ctx := context.Background()
+
+	// A poster brought over from the Postarr app: Plex has it, the others do not.
+	a.st.change(func(s *saved) { s.Choices["1"] = choice{Poster: "adopted123.jpg", Adopt: true} })
+	movie := title{ID: 1, Kind: "movie", Name: "The Matrix", TMDB: 603}
+	if sent, err := a.syncOne(ctx, movie, false); err != nil || !sent {
+		t.Fatalf("first check: %v %v", sent, err)
+	}
+	if toHub != 1 || len(toPlex) != 0 || len(toJelly) != 1 || len(toEmby) != 1 || toJelly[0] != "/Items/m1/Images/Primary image/jpeg "+strconv.Itoa(buf.Len()) {
+		t.Fatalf("an imported poster: hub %d plex %v jellyfin %v emby %v", toHub, toPlex, toJelly, toEmby)
+	}
+	c := a.st.chosen(1)
+	if c.Sig == "" || c.Sent["jellyfin"] != c.Sig || c.Sent["emby"] != c.Sig || len(c.Sent) != 2 {
+		t.Fatalf("what was sent was not written down: %+v", c)
+	}
+	if sent, _ := a.syncOne(ctx, movie, false); sent || toHub != 1 || len(toJelly) != 1 || len(toEmby) != 1 {
+		t.Fatalf("a second check should do nothing: hub %d jellyfin %v emby %v", toHub, toJelly, toEmby)
+	}
+	// A server that missed the poster gets it at the next check, and only that one.
+	a.st.setSent(1, "emby", "")
+	if sent, _ := a.syncOne(ctx, movie, false); !sent || toHub != 1 || len(toPlex) != 0 || len(toJelly) != 1 || len(toEmby) != 2 {
+		t.Fatalf("catching one server up: hub %d plex %v jellyfin %v emby %v", toHub, toPlex, toJelly, toEmby)
+	}
+	// A background goes to all of them.
+	if _, err := a.draw(ctx, movie, "backdrop", "backdrop12.jpg", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(toPlex) != 1 || toPlex[0] != "/library/metadata/10/arts" || len(toJelly) != 2 || !strings.HasPrefix(toJelly[1], "/Items/m1/Images/Backdrop/0 ") || len(toEmby) != 3 {
+		t.Fatalf("a background: plex %v jellyfin %v emby %v", toPlex, toJelly, toEmby)
+	}
+
+	// The show is in Jellyfin and Emby but not in Plex: its seasons are still found.
+	show := title{ID: 2, Kind: "show", Name: "The Matrix (series)", TMDB: 603}
+	a.st.change(func(s *saved) {
+		s.Choices["2"] = choice{Poster: "showpost12.jpg", Seasons: map[string]seasonPick{"1": {File: "season0001.jpg", Hand: true}}}
+	})
+	toJelly, toEmby = nil, nil
+	if sent, err := a.syncOne(ctx, show, false); err != nil || !sent {
+		t.Fatalf("the show: %v %v", sent, err)
+	}
+	want := []string{"/Items/s1/Images/Primary", "/Items/s1a/Images/Primary"}
+	for name, got := range map[string][]string{"jellyfin": toJelly, "emby": toEmby} {
+		if len(got) != 2 || !strings.HasPrefix(got[0], want[0]+" ") || !strings.HasPrefix(got[1], want[1]+" ") {
+			t.Fatalf("%s got %v, want the show's poster then season 1's", name, got)
+		}
+	}
+	if p := a.st.chosen(2).Seasons["1"]; p.Sent["jellyfin"] == "" || p.Sent["emby"] == "" || p.Sig != "" || !p.Hand {
+		t.Fatalf("the season poster was not written down: %+v", p)
+	}
+	if sent, _ := a.syncOne(ctx, show, false); sent || len(toJelly) != 2 || len(toEmby) != 2 {
+		t.Fatalf("a second check of the show should do nothing: jellyfin %v emby %v", toJelly, toEmby)
+	}
+	// Picking a season poster by hand sends it again, everywhere it can go.
+	if err := a.drawSeason(ctx, show, 1, "season0002.jpg", false); err != nil {
+		t.Fatal(err)
+	}
+	if len(toJelly) != 3 || len(toEmby) != 3 || a.st.chosen(2).Seasons["1"].File != "season0002.jpg" {
+		t.Fatalf("a season poster picked by hand: jellyfin %v emby %v", toJelly, toEmby)
+	}
+	if err := a.drawSeason(ctx, show, 7, "season0003.jpg", false); err == nil {
+		t.Fatal("a season no server has was sent somewhere")
+	}
+}
+
+func TestActivityFeed(t *testing.T) {
+	f := &feed{}
+	fmt.Fprintf(f, "first\n")
+	fmt.Fprintf(f, "MDBList: Get \"https://api.mdblist.com/user?apikey=SECRET1&x=1\": timeout\n")
+	fmt.Fprintf(f, "plex token=SECRET2 api_key=SECRET3\n\n")
+	got := f.recent(10)
+	if len(got) != 3 || got[2].Text != "first" {
+		t.Fatalf("not newest first: %+v", got)
+	}
+	for _, l := range got {
+		if strings.Contains(l.Text, "SECRET") {
+			t.Fatalf("a key was kept: %q", l.Text)
+		}
+	}
+	if !strings.Contains(got[1].Text, "apikey=…&x=1") {
+		t.Fatalf("redaction went too far: %q", got[1].Text)
+	}
+	for i := 0; i < feedKeep+50; i++ {
+		fmt.Fprintf(f, "line %d\n", i)
+	}
+	if all := f.recent(1000); len(all) != feedKeep || all[0].Text != fmt.Sprintf("line %d", feedKeep+49) {
+		t.Fatalf("kept %d lines, newest %q", len(all), all[0].Text)
+	}
+
+	// The Automatic page carries the feed and the title being worked on, and
+	// its reload address (auto~r<n>) changes nothing.
+	activity = &feed{}
+	fmt.Fprintf(activity, "Heat: new poster saved to HolyArrs and Plex (300 KB, 2 badges, file)\n")
+	fmt.Fprintf(activity, "Alien: the poster could not be sent to Plex: 500\n")
+	a := &app{tmdb: newTMDB("", ""), jobs: map[string]*applyJob{}, st: openStore(""), ctx: context.Background(), pending: map[int64]bool{}, qcache: map[int64]qEntry{}, plex: newPlex("", ""), more: newExtra("", "")}
+	a.state = runState{Running: true, Done: 120, Total: 1824, Changed: 37, Failed: 1, Now: "Mary Queen of Scots"}
+	pl, _ := json.Marshal(map[string]string{"path": "auto~r1733712345678.html"})
+	b, err := a.pageFile(context.Background(), job{Op: "file", Payload: pl})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(b)
+	for _, want := range []string{`"feed":[`, `Alien: the poster could not be sent`, `"now":"Mary Queen of Scots"`, `"done":120`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("the page lacks %s", want)
+		}
+	}
+	if a.again || a.st.auto() {
+		t.Fatal("reloading the page started or changed something")
+	}
+	if p := os.Getenv("POSTARR_DUMP"); p != "" {
+		_ = os.WriteFile(p, b, 0o644)
 	}
 }
