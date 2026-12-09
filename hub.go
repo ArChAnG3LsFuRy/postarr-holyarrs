@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -185,6 +188,30 @@ func (h *hub) setArtwork(ctx context.Context, titleID int64, kind string, pic []
 		"kind":     kind,
 		"image":    base64.StdEncoding.EncodeToString(pic),
 	}, nil)
+}
+
+// hubArtName is the name HolyArrs files a picture under: the first half of
+// its SHA-256, in hex, as its artwork folder shows.
+func hubArtName(pic []byte) string {
+	sum := sha256.Sum256(pic)
+	return hex.EncodeToString(sum[:16])
+}
+
+var artNameRE = regexp.MustCompile(`\b[0-9a-f]{32}\b`)
+
+// artNames lists the picture names a title's details mention.
+func artNames(raw any) []string {
+	b, _ := json.Marshal(raw)
+	return artNameRE.FindAllString(string(b), -1)
+}
+
+// posterNames reads a title's details afresh for the picture names in them.
+func (h *hub) posterNames(ctx context.Context, titleID int64) ([]string, error) {
+	var raw any
+	if err := h.call(ctx, http.MethodGet, "/api/v1/titles/"+strconv.FormatInt(titleID, 10), nil, &raw); err != nil {
+		return nil, err
+	}
+	return artNames(raw), nil
 }
 
 // job is one piece of work HolyArrs hands the plugin on a hook.

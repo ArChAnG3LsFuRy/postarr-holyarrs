@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,9 +52,14 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 	lay := a.st.layout()
 	var q quality
 	var sig string
+	var hubArt []string // the picture names HolyArrs' details for the title mention
+	hubRead := false
 	if art == "poster" {
 		if lay.any() {
 			q = a.quality(ctx, t)
+			hubArt, hubRead = q.hubArt, q.hubRead
+		} else if names, err := a.hub.posterNames(ctx, t.ID); err == nil {
+			hubArt, hubRead = names, true
 		}
 		sig = signature(file, q, lay)
 	}
@@ -66,7 +72,27 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 	// A poster brought over from the Postarr app is in Plex already: only
 	// HolyArrs needs it, and Plex's copy stays until something changes.
 	adopt := art == "poster" && !force && c.Adopt && c.Poster == file
-	toHub := force || art != "poster" || c.Poster != file || c.Sig != sig
+	// HolyArrs puts its own poster back now and then, when it refreshes a
+	// title's details. The name it shows the poster under says whether it is
+	// still the one sent from here; if not, HolyArrs gets this one again.
+	// Plex and the other servers keep theirs: HolyArrs' refresh doesn't reach them.
+	swapped := false
+	if hubRead && len(hubArt) == 0 {
+		a.hubUnmatched(t)
+	}
+	if art == "poster" && hubRead && c.Poster == file && c.Sig == sig {
+		switch c.Hub {
+		case "-": // HolyArrs doesn't say, so there is nothing to compare
+		case "": // sent before the name was kept: once more, to learn it
+			swapped = len(hubArt) > 0
+		default: // details that name no picture at all say nothing either way
+			swapped = len(hubArt) > 0 && !slices.Contains(hubArt, c.Hub)
+		}
+		if swapped && c.Hub != "" {
+			log.Printf("%s: HolyArrs had put another poster on it; sending this one again", t.Name)
+		}
+	}
+	toHub := force || art != "poster" || c.Poster != file || c.Sig != sig || swapped
 	toPlex := plexKey != "" && !adopt && (force || art != "poster" || c.Poster != file || c.PlexSig != sig)
 	// The other media servers that have the title and not yet this picture.
 	var others []dest
@@ -90,11 +116,13 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		if err == nil {
 			pic, err = addBadges(pic, q, lay, art == "poster")
 		}
+		var hubName string
 		if err == nil && toHub {
 			// HolyArrs gets a copy small enough for it; Plex gets the full one.
 			var forHub []byte
 			if forHub, err = fitBytes(pic, hubBytes); err == nil {
 				err = a.hub.setArtwork(ctx, t.ID, art, forHub)
+				hubName = hubArtName(forHub)
 			}
 		}
 		if err != nil {
@@ -121,6 +149,9 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 			}
 		}
 		a.st.choose(t.ID, art, file, auto, sig, plexSig)
+		if toHub && art == "poster" {
+			a.st.setHub(t.ID, a.confirmHub(ctx, t, hubName))
+		}
 		// The other servers come last and, like Plex, never undo what went
 		// before: one that could not be reached is tried again at the next check.
 		for _, d := range others {
@@ -143,6 +174,37 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		return true, nil
 	}
 	return false, last
+}
+
+// confirmHub reads the title back from HolyArrs after a poster was sent and
+// says what to keep for it: the poster's name when HolyArrs shows it, "-"
+// when HolyArrs' details name no picture that could be matched (so a later
+// check can't go round sending it again and again), and "" when HolyArrs
+// couldn't be asked, so the next check finds out.
+func (a *app) confirmHub(ctx context.Context, t title, name string) string {
+	// What was remembered about the title is from before the poster changed.
+	a.mu.Lock()
+	delete(a.qcache, t.ID)
+	a.mu.Unlock()
+	if name == "" {
+		return ""
+	}
+	names, err := a.hub.posterNames(ctx, t.ID)
+	switch {
+	case err != nil:
+		return ""
+	case slices.Contains(names, name):
+		return name
+	}
+	a.hubUnmatched(t)
+	return "-"
+}
+
+// hubUnmatched says, once, that HolyArrs' details don't show a poster's name.
+func (a *app) hubUnmatched(t title) {
+	a.hubOnce.Do(func() {
+		log.Printf("HolyArrs does not say which poster a title has in a way this plugin can match, so a poster HolyArrs puts back on its own is not noticed (first seen on %s)", t.Name)
+	})
 }
 
 // quality is qualityOf, remembered for a couple of minutes: a show's poster
@@ -605,7 +667,10 @@ func (a *app) schedule(ctx context.Context) {
 				a.startSync(nil)
 			}
 		case <-daily.C:
-			if a.st.auto() {
+			// A big library can take longer to check than the time between
+			// checks; one still going is enough, rather than another queued
+			// straight after it, and the next tick comes round soon enough.
+			if a.st.auto() && !a.run().Running {
 				a.startSync(nil)
 			}
 		case <-quick.C:

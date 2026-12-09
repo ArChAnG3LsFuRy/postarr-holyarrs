@@ -25,6 +25,11 @@ var badgeFS embed.FS
 
 // quality is what a title's file is: the part badges are made from.
 type quality struct {
+	// The picture names in the title's details as HolyArrs gave them, read
+	// along with the rest; hubRead says the details could be read at all.
+	hubArt  []string
+	hubRead bool
+
 	Resolution int      `json:"resolution,omitempty"` // lines: 2160, 1080...
 	HDR        []string `json:"hdr,omitempty"`
 	Audio      string   `json:"audio,omitempty"`

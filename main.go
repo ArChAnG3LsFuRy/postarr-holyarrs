@@ -117,7 +117,8 @@ type app struct {
 	pending map[int64]bool
 	qcache  map[int64]qEntry
 	plex    *plex
-	servers []server // Emby and Jellyfin, each used only when it is set up
+	servers []server  // Emby and Jellyfin, each used only when it is set up
+	hubOnce sync.Once // says once that HolyArrs' poster names can't be read
 }
 
 func (a *app) keepDeclared(ctx context.Context) {

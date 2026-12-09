@@ -30,6 +30,8 @@ func (h *hub) qualityOf(ctx context.Context, t title) quality {
 			if i == 0 {
 				readScores(raw, &scores)
 				readTitle(raw, &scores)
+				// Which poster HolyArrs shows: read here, so no extra call is needed.
+				scores.hubArt, scores.hubRead = artNames(raw), true
 			}
 		}
 	}
@@ -69,6 +71,7 @@ func (h *hub) qualityOf(ctx context.Context, t title) quality {
 	q := pick(found, kind == "movie")
 	q.IMDb, q.RT, q.Metacritic, q.Letterboxd, q.TMDB = scores.IMDb, scores.RT, scores.Metacritic, scores.Letterboxd, scores.TMDB
 	q.Audience, q.Trakt, q.Rating, q.Language = scores.Audience, scores.Trakt, scores.Rating, scores.Language
+	q.hubArt, q.hubRead = scores.hubArt, scores.hubRead
 	// What the files say together.
 	for _, f := range found {
 		if f.Added.After(q.Added) {

@@ -952,3 +952,118 @@ func TestActivityFeed(t *testing.T) {
 		_ = os.WriteFile(p, b, 0o644)
 	}
 }
+
+// HolyArrs puts its own poster back when it refreshes a title. The name it
+// shows the poster under gives that away, and the poster goes back to
+// HolyArrs alone; Plex, which HolyArrs' refresh doesn't touch, is left be.
+func TestHolyArrsSwapNoticed(t *testing.T) {
+	for _, badges := range []bool{false, true} {
+		var hubSends, plexSends int
+		names := map[string]string{} // title id -> the poster name HolyArrs shows
+		expose := true               // whether HolyArrs' details say it
+		hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/artwork"):
+				var b struct {
+					ID    int64  `json:"title_id"`
+					Kind  string `json:"kind"`
+					Image string `json:"image"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&b)
+				pic, _ := base64.StdEncoding.DecodeString(b.Image)
+				if b.Kind == "poster" {
+					names[strconv.FormatInt(b.ID, 10)] = hubArtName(pic)
+					hubSends++
+				}
+				_, _ = io.WriteString(w, `{}`)
+			case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/api/v1/titles/") && !strings.Contains(r.URL.Path[15:], "/"):
+				id := r.URL.Path[15:]
+				if expose {
+					fmt.Fprintf(w, `{"id":%s,"kind":"movie","artwork":["poster:%s.jpg"],"files":[{"resolution":1080}]}`, id, names[id])
+				} else {
+					fmt.Fprintf(w, `{"id":%s,"kind":"movie","files":[{"resolution":1080}]}`, id)
+				}
+			default:
+				_, _ = io.WriteString(w, `{}`)
+			}
+		}))
+		plexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/library/sections":
+				_, _ = io.WriteString(w, `{"MediaContainer":{"Directory":[{"key":"1","type":"movie"}]}}`)
+			case r.URL.Path == "/library/sections/1/all":
+				_, _ = io.WriteString(w, `{"MediaContainer":{"Metadata":[{"ratingKey":"10","type":"movie","Guid":[{"id":"tmdb://348"}]},{"ratingKey":"11","type":"movie","Guid":[{"id":"tmdb://949"}]}]}}`)
+			case r.Method == "POST" || r.Method == "PUT":
+				plexSends++
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 600, 900)), nil); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		a := &app{tmdb: newTMDB("k", ""), jobs: map[string]*applyJob{}, st: openStore(dir), data: dir, hub: newHub(hubSrv.URL, "x"), ctx: context.Background(),
+			pending: map[int64]bool{}, qcache: map[int64]qEntry{}, plex: newPlex(plexSrv.URL, "tok"), more: newExtra("", "")}
+		a.plex.bad = ""
+		a.tmdb.c = &http.Client{Transport: fakePictures{buf.Bytes()}}
+		if badges {
+			a.st.setLayout(defaultLayout())
+		} else {
+			a.st.setLayout(layout{})
+		}
+		ctx := context.Background()
+		check := func(step string, wantHub, wantPlex int) {
+			t.Helper()
+			a.qcache = map[int64]qEntry{} // a real check comes long after the last one
+			if hubSends != wantHub || plexSends != wantPlex {
+				t.Fatalf("badges %v, %s: %d sent to HolyArrs (want %d), %d to Plex (want %d)", badges, step, hubSends, wantHub, plexSends, wantPlex)
+			}
+		}
+		alien := title{ID: 1, Kind: "movie", Name: "Alien", TMDB: 348}
+		a.st.change(func(s *saved) { s.Choices["1"] = choice{Poster: "picked.jpg"} })
+		if _, err := a.syncOne(ctx, alien, false); err != nil {
+			t.Fatal(err)
+		}
+		check("first send", 1, 1)
+		if c := a.st.chosen(1); c.Hub == "" || c.Hub != names["1"] {
+			t.Fatalf("badges %v: the name HolyArrs gave the poster was not kept: %+v, HolyArrs has %q", badges, c, names["1"])
+		}
+		a.qcache = map[int64]qEntry{}
+		_, _ = a.syncOne(ctx, alien, false)
+		check("nothing changed", 1, 1)
+		// HolyArrs refreshes the title and puts TMDB's poster back.
+		names["1"] = "0123456789abcdef0123456789abcdef"
+		_, _ = a.syncOne(ctx, alien, false)
+		check("HolyArrs swapped it", 2, 1)
+		if a.st.chosen(1).Hub != names["1"] || names["1"] == "0123456789abcdef0123456789abcdef" {
+			t.Fatalf("badges %v: after sending it again HolyArrs should have it", badges)
+		}
+		_, _ = a.syncOne(ctx, alien, false)
+		check("settled again", 2, 1)
+		// A poster sent before the name was kept goes once more to learn it.
+		a.st.change(func(s *saved) { c := s.Choices["1"]; c.Hub = ""; s.Choices["1"] = c })
+		_, _ = a.syncOne(ctx, alien, false)
+		check("learning the name", 3, 1)
+		_, _ = a.syncOne(ctx, alien, false)
+		check("name learnt", 3, 1)
+		// When HolyArrs' details don't name the poster, nothing is compared and
+		// nothing goes round in circles.
+		expose = false
+		heat := title{ID: 2, Kind: "movie", Name: "Heat", TMDB: 949}
+		a.st.change(func(s *saved) { s.Choices["2"] = choice{Poster: "picked2.jpg"} })
+		_, _ = a.syncOne(ctx, heat, false)
+		check("a title HolyArrs doesn't name", 4, 2)
+		if h := a.st.chosen(2).Hub; h != "-" {
+			t.Fatalf("badges %v: Hub should say HolyArrs doesn't tell, got %q", badges, h)
+		}
+		for i := 0; i < 2; i++ {
+			_, _ = a.syncOne(ctx, heat, false)
+			_, _ = a.syncOne(ctx, alien, false)
+		}
+		check("no names to compare", 4, 2)
+		hubSrv.Close()
+		plexSrv.Close()
+	}
+}

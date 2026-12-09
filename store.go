@@ -180,6 +180,10 @@ type choice struct {
 	// Sent is Sig for the copy of the poster sent to each other media server
 	// (Emby, Jellyfin), by the server's id.
 	Sent map[string]string `json:"sent,omitempty"`
+	// Hub is the name HolyArrs filed the poster sent from here under, so a
+	// poster HolyArrs swaps on its own (when it refreshes a title) is noticed.
+	// Empty when not known yet; "-" when HolyArrs doesn't say.
+	Hub string `json:"hub,omitempty"`
 	// Seasons are the season posters sent to the media servers, by season number.
 	Seasons map[string]seasonPick `json:"seasons,omitempty"`
 }
@@ -309,6 +313,17 @@ func (st *store) setSent(titleID int64, server, sig string) {
 	st.write()
 }
 
+// setHub notes the name HolyArrs filed a title's poster under.
+func (st *store) setHub(titleID int64, name string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	k := strconv.FormatInt(titleID, 10)
+	c := st.s.Choices[k]
+	c.Hub = name
+	st.s.Choices[k] = c
+	st.write()
+}
+
 func (st *store) setPref(titleID int64, pref string) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -325,7 +340,7 @@ func (st *store) release(titleID int64) {
 	defer st.mu.Unlock()
 	k := strconv.FormatInt(titleID, 10)
 	c := st.s.Choices[k]
-	c.Poster, c.Auto, c.Sig, c.Pref, c.PlexSig, c.Adopt, c.Sent = "", false, "", "", "", false, nil
+	c.Poster, c.Auto, c.Sig, c.Pref, c.PlexSig, c.Adopt, c.Sent, c.Hub = "", false, "", "", "", false, nil, ""
 	st.s.Choices[k] = c
 	st.write()
 }
