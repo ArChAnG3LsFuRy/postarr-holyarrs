@@ -627,7 +627,9 @@ func (a *app) sync(ctx context.Context, only map[int64]bool) {
 			a.state.Last = t.Name + ": " + err.Error()
 		}
 		a.mu.Unlock()
-		if err != nil && !errors.Is(err, errNoPoster) {
+		if errors.Is(err, errNoPoster) {
+			log.Printf("%s: no poster found to use", t.Name)
+		} else if err != nil {
 			log.Printf("%s: %v", t.Name, err)
 		}
 		// HolyArrs allows a plugin about 600 calls a minute; a title takes
