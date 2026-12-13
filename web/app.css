@@ -98,4 +98,6 @@ select option { background: #1b1f27; color: #e8eaf0; }
 .feedline { display: flex; gap: 10px; padding: 3px 14px; color: var(--text); }
 .feedline time { color: var(--dim); flex: none; font-variant-numeric: tabular-nums; min-width: 72px; }
 .feedline.bad span { color: #f3b0b0; }
+.feedline.good span { color: #5fd38a; }
+.feedline.warn span { color: #e0a35a; }
 .feedline.dim { color: var(--dim); }

@@ -662,7 +662,10 @@
     if (!fl.length) feed.appendChild(el('div', 'feedline dim', 'Nothing yet since the plugin started.'));
     fl.forEach(function (f) {
       var d = new Date(f.at);
-      var row = el('div', 'feedline' + (/could not|problem|not understood|failed|error/i.test(f.text) ? ' bad' : ''));
+      var kind = /could not|problems?\b(?![^,]*\b0 problems)|not understood|failed|error/i.test(f.text) && !/, 0 problems$/.test(f.text) ? ' bad'
+        : /put another poster|not noticed|no TMDB API key/i.test(f.text) ? ' warn'
+        : /\bsaved to\b|\bsent\b/i.test(f.text) ? ' good' : '';
+      var row = el('div', 'feedline' + kind);
       row.appendChild(el('time', '', isNaN(d) ? '' : d.toLocaleTimeString()));
       row.appendChild(el('span', '', f.text));
       feed.appendChild(row);
