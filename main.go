@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
@@ -121,11 +122,31 @@ type app struct {
 	hubOnce sync.Once // says once that HolyArrs' poster names can't be read
 }
 
+// postarrPages are the pages HolyArrs lists. The second is also an entry in
+// the More menu of every movie and show (HolyArrs 1.4.0 and later), which
+// opens the poster picker for that title.
+func postarrPages(onTitles bool) []map[string]any {
+	pages := []map[string]any{{"id": "posters", "title": "Postarr", "file": "index.html"}}
+	if onTitles {
+		pages = append(pages, map[string]any{"id": "choose", "title": "Choose poster", "file": "choose.html", "on_titles": []string{"movie", "show"}})
+	}
+	return pages
+}
+
+// declarePages sends the page list. A HolyArrs from before 1.4.0 refuses a
+// list with a title action (400), so then the list goes again without it.
+func (a *app) declarePages(ctx context.Context) error {
+	err := a.hub.call(ctx, "PUT", "/api/v1/plugin-hooks/pages", postarrPages(true), nil)
+	if hubStatus(err) == http.StatusBadRequest {
+		return a.hub.call(ctx, "PUT", "/api/v1/plugin-hooks/pages", postarrPages(false), nil)
+	}
+	return err
+}
+
 func (a *app) keepDeclared(ctx context.Context) {
-	pages := []map[string]string{{"id": "posters", "title": "Postarr", "file": "index.html"}}
 	wait := 2 * time.Second
 	for {
-		err := a.hub.call(ctx, "PUT", "/api/v1/plugin-hooks/pages", pages, nil)
+		err := a.declarePages(ctx)
 		if err != nil && ctx.Err() == nil {
 			log.Printf("could not add the Postarr page yet: %v", err)
 			wait = min(wait*2, time.Minute)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -950,6 +951,66 @@ func TestActivityFeed(t *testing.T) {
 	}
 	if p := os.Getenv("POSTARR_DUMP"); p != "" {
 		_ = os.WriteFile(p, b, 0o644)
+	}
+}
+
+// The "Choose poster" entry in a title's More menu: HolyArrs 1.4.0 takes it,
+// an older HolyArrs refuses the list (400) and gets it again without, and
+// the page it opens is served and moves on to the picker.
+func TestTitleAction(t *testing.T) {
+	for _, newer := range []bool{true, false} {
+		var sent [][]map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPut || r.URL.Path != "/api/v1/plugin-hooks/pages" {
+				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			var pages []map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&pages)
+			sent = append(sent, pages)
+			for _, p := range pages {
+				if _, ok := p["on_titles"]; ok && !newer {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"error":"unknown field on_titles"}`)
+					return
+				}
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		a := &app{hub: newHub(srv.URL, "x")}
+		if err := a.declarePages(context.Background()); err != nil {
+			t.Fatalf("newer=%v: %v", newer, err)
+		}
+		srv.Close()
+		want := 1
+		if !newer {
+			want = 2
+		}
+		if len(sent) != want {
+			t.Fatalf("newer=%v: sent the list %d times, want %d", newer, len(sent), want)
+		}
+		last := sent[len(sent)-1]
+		if last[0]["file"] != "index.html" {
+			t.Fatalf("the library page went missing: %v", last)
+		}
+		if newer {
+			if len(last) != 2 || last[1]["file"] != "choose.html" || fmt.Sprint(last[1]["on_titles"]) != "[movie show]" || last[1]["title"] != "Choose poster" {
+				t.Fatalf("the title action is wrong: %v", last)
+			}
+		} else if len(last) != 1 {
+			t.Fatalf("an older HolyArrs was sent the title action again: %v", last)
+		}
+	}
+	if hubStatus(errors.New("x")) != 0 {
+		t.Fatal("a plain error read as a HolyArrs answer")
+	}
+
+	a := &app{tmdb: newTMDB("", ""), jobs: map[string]*applyJob{}, st: openStore(""), ctx: context.Background(), pending: map[int64]bool{}, qcache: map[int64]qEntry{}, plex: newPlex("", ""), more: newExtra("", "")}
+	pl, _ := json.Marshal(map[string]string{"path": "choose.html"})
+	b, err := a.pageFile(context.Background(), job{Op: "file", Payload: pl})
+	if err != nil || !strings.Contains(string(b), `"view":"choose"`) || !strings.Contains(string(b), "function choose()") {
+		t.Fatalf("choose.html: %v", err)
 	}
 }
 

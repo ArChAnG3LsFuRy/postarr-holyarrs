@@ -69,12 +69,29 @@ func (h *hub) call(ctx context.Context, method, path string, body, out any) erro
 		return nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return fmt.Errorf("%s %s: %d %s", method, path, resp.StatusCode, clip(string(raw), 300))
+		return &hubError{status: resp.StatusCode, msg: fmt.Sprintf("%s %s: %d %s", method, path, resp.StatusCode, clip(string(raw), 300))}
 	}
 	if out != nil && len(raw) > 0 {
 		return json.Unmarshal(raw, out)
 	}
 	return nil
+}
+
+// hubError is HolyArrs saying no, with the status it answered.
+type hubError struct {
+	status int
+	msg    string
+}
+
+func (e *hubError) Error() string { return e.msg }
+
+// hubStatus is the status HolyArrs refused a call with, or 0 for any other failure.
+func hubStatus(err error) int {
+	var he *hubError
+	if errors.As(err, &he) {
+		return he.status
+	}
+	return 0
 }
 
 func clip(s string, n int) string {

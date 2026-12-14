@@ -792,5 +792,17 @@
     }
   }
 
-  ({ list: list, pick: pick, wait: wait, badges: badges, auto: auto, clist: clist, cpick: cpick, acoll: acoll, 'import': importer }[D.view] || list)();
+  // Opened from a title's More menu in HolyArrs: the title is in this page's
+  // own address (?title_id=123&kind=movie), which the plugin never sees, so
+  // the page reads it and opens that title's picker. Without one it shows
+  // the library, as HolyArrs asks of such a page.
+  function choose() {
+    var q = new URLSearchParams(location.search);
+    var id = q.get('title_id') || '', kind = q.get('kind') === 'show' ? 'show' : 'movie';
+    app.appendChild(el('p', 'hint', 'Opening the posters for this title…'));
+    if (/^[1-9]\d{0,14}$/.test(id)) go('pick~' + id + '~poster.html#kind=' + kind);
+    else go('index.html');
+  }
+
+  ({ list: list, choose: choose, pick: pick, wait: wait, badges: badges, auto: auto, clist: clist, cpick: cpick, acoll: acoll, 'import': importer }[D.view] || list)();
 })();

@@ -10,6 +10,7 @@ This is the HolyArrs plugin version of [Postarr](https://github.com/ArChAnG3LsFu
 - Lists your movies and shows.
 - Shows the posters and backgrounds TMDB has for a title.
 - Saves the one you pick into HolyArrs as that title's artwork.
+- On HolyArrs 1.4.0 or newer, adds **Choose poster** to every movie's and show's More menu, which opens the picker for that title.
 
 ## What is coming
 

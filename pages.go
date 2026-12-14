@@ -26,6 +26,10 @@ import (
 // opening another address, which the plugin builds on the spot:
 //
 //	index.html                         the library
+//	choose.html?title_id=<n>&kind=<k>   from a title's More menu in HolyArrs:
+//	                                    the page reads the title from its own
+//	                                    address (HolyArrs keeps that part from
+//	                                    the plugin) and opens its picker
 //	pick~<title>~<poster|backdrop>.html     the pictures to choose from
 //	apply~<title>~<kind>~<file>.html        save one, then show the result
 //	wait~<job>~<n>.html                     a save that is still going
@@ -44,7 +48,7 @@ var (
 	pageJS string
 )
 
-var pagePath = regexp.MustCompile(`^(index|pick|apply|wait|badges|layout|textless|auto|release|clist|cpick|capply|acoll|acsave|acrun|import|imprun)((?:~[A-Za-z0-9._-]+)*)\.html$`)
+var pagePath = regexp.MustCompile(`^(index|choose|pick|apply|wait|badges|layout|textless|auto|release|clist|cpick|capply|acoll|acsave|acrun|import|imprun)((?:~[A-Za-z0-9._-]+)*)\.html$`)
 
 // HolyArrs refuses an answer much over a megabyte, and a page carries its
 // pictures inside it, so a page shows a few at a time and keeps to a budget.
@@ -97,6 +101,10 @@ func (a *app) view(ctx context.Context, name string, args []string) map[string]a
 			return fail("list", err)
 		}
 		return map[string]any{"view": "list", "titles": ts, "has_key": a.tmdb.key != ""}
+
+	case "choose":
+		// Only the page can see which title; it moves on to the picker at once.
+		return map[string]any{"view": "choose"}
 
 	case "pick":
 		if (len(args) != 2 && len(args) != 3) || !artOK(args[1]) {
