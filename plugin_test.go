@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -725,6 +726,15 @@ func TestAdoptedPosterLeavesPlexAlone(t *testing.T) {
 // it notes down. It answers only a request that carries the key the way the
 // real server of that kind wants it.
 func fakeMB(kind string, uploads *[]string) *httptest.Server {
+	return fakeMBBacks(kind, uploads, map[string][]string{})
+}
+
+// fakeMBBacks is fakeMB with each item's backgrounds kept in backs, first
+// first. Like Jellyfin, the fake Jellyfin adds a background sent to it after
+// the others; the fake Emby replaces the first.
+func fakeMBBacks(kind string, uploads *[]string, backs map[string][]string) *httptest.Server {
+	var mu sync.Mutex
+	n := 0
 	prefix := ""
 	if kind == "emby" {
 		prefix = "/emby"
@@ -757,7 +767,43 @@ func fakeMB(kind string, uploads *[]string) *httptest.Server {
 				return
 			}
 			_, _ = io.WriteString(w, `{"Items":[{"Id":"m1","Type":"Movie","ProviderIds":{"Tmdb":"603","Imdb":"tt1"}},{"Id":"s1","Type":"Series","ProviderIds":{"tmdb":"603","Tvdb":"9"}},{"Id":"b1","Type":"BoxSet","ProviderIds":{"Tmdb":"77"}}],"TotalRecordCount":3}`)
+		case r.Method == "GET" && strings.HasPrefix(path, "/Items/") && strings.HasSuffix(path, "/Images"):
+			mu.Lock()
+			defer mu.Unlock()
+			item := strings.Split(path, "/")[2]
+			var list []string
+			for i, p := range backs[item] {
+				list = append(list, fmt.Sprintf(`{"ImageType":"Backdrop","ImageIndex":%d,"Path":%q}`, i, p))
+			}
+			list = append(list, `{"ImageType":"Primary","Path":"/config/metadata/poster.jpg"}`)
+			_, _ = io.WriteString(w, "["+strings.Join(list, ",")+"]")
+		case r.Method == "POST" && strings.HasSuffix(path, "/Index"):
+			mu.Lock()
+			defer mu.Unlock()
+			parts := strings.Split(path, "/") // /Items/{id}/Images/Backdrop/{i}/Index
+			item, from := parts[2], parts[5]
+			i, err := strconv.Atoi(from)
+			if err != nil || i >= len(backs[item]) || r.URL.Query().Get("newIndex") != "0" {
+				w.WriteHeader(400)
+				return
+			}
+			b := backs[item]
+			moved := b[i]
+			backs[item] = append([]string{moved}, append(append([]string{}, b[:i]...), b[i+1:]...)...)
+			w.WriteHeader(204)
 		case r.Method == "POST" && strings.HasPrefix(path, "/Items/"):
+			if strings.Contains(path, "/Images/Backdrop") {
+				mu.Lock()
+				item := strings.Split(path, "/")[2]
+				n++
+				p := fmt.Sprintf("/config/metadata/%s/backdrop%d.jpg", item, n)
+				if kind == "emby" && len(backs[item]) > 0 {
+					backs[item][0] = p
+				} else {
+					backs[item] = append(backs[item], p)
+				}
+				mu.Unlock()
+			}
 			b, _ := io.ReadAll(r.Body)
 			raw, err := base64.StdEncoding.DecodeString(string(b))
 			if err != nil {
@@ -1495,5 +1541,48 @@ func TestPlexCopies(t *testing.T) {
 	}
 	if got := brief([]byte(strings.Repeat("word ", 40))); len(got) > 2+100+5 {
 		t.Fatalf("brief is too long: %d", len(got))
+	}
+}
+
+// A background sent to Jellyfin, which adds it behind the ones it has, is
+// moved to the front, where it is the one shown; Emby, which replaces the
+// first, is left as it is. The older backgrounds stay.
+func TestBackgroundComesFirst(t *testing.T) {
+	ctx := context.Background()
+	for _, kind := range []string{"jellyfin", "emby"} {
+		var got []string
+		backs := map[string][]string{"m1": {"/config/metadata/m1/tmdb.jpg", "/media/movies/m1/fanart.jpg"}}
+		srv := fakeMBBacks(kind, &got, backs)
+		m := newJellyfin(srv.URL, "key")
+		if kind == "emby" {
+			m = newEmby(srv.URL, "key")
+		}
+		m.bad = ""
+		if err := m.upload(ctx, "m1", "backdrop", []byte("\xff\xd8jpeg")); err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		want := "[/config/metadata/m1/backdrop1.jpg /config/metadata/m1/tmdb.jpg /media/movies/m1/fanart.jpg]"
+		if kind == "emby" {
+			want = "[/config/metadata/m1/backdrop1.jpg /media/movies/m1/fanart.jpg]"
+		}
+		if fmt.Sprint(backs["m1"]) != want {
+			t.Fatalf("%s: backgrounds %v, want %s", kind, backs["m1"], want)
+		}
+		// A second one goes first too; a poster moves nothing.
+		if err := m.upload(ctx, "m1", "backdrop", []byte("\xff\xd8jpeg2")); err != nil {
+			t.Fatal(err)
+		}
+		if backs["m1"][0] != "/config/metadata/m1/backdrop2.jpg" {
+			t.Fatalf("%s: the second background is not first: %v", kind, backs["m1"])
+		}
+		before := fmt.Sprint(backs["m1"])
+		if err := m.upload(ctx, "m1", "poster", []byte("\xff\xd8jpeg")); err != nil || fmt.Sprint(backs["m1"]) != before {
+			t.Fatalf("%s: a poster changed the backgrounds: %v %v", kind, backs["m1"], err)
+		}
+		// An item with no backgrounds: the new one is simply there.
+		if err := m.upload(ctx, "m2", "backdrop", []byte("\xff\xd8jpeg")); err != nil || len(backs["m2"]) != 1 {
+			t.Fatalf("%s: an item with none: %v %v", kind, backs["m2"], err)
+		}
+		srv.Close()
 	}
 }

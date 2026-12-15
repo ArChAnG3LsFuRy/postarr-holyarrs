@@ -296,10 +296,19 @@ func (m *mbServer) seasons(ctx context.Context, show string) (map[int]string, er
 
 // upload gives an item a new poster ("Primary") or its first background.
 // Both servers take the picture as base64 text, with its real kind named.
+// A server may add a background after the ones it has rather than replace
+// the first (Jellyfin does), so a new one is then moved to the front, where
+// it is the one shown; the older ones stay behind it.
 func (m *mbServer) upload(ctx context.Context, item, art string, pic []byte) error {
 	what := "Primary"
+	var before []mbImage
 	if art == "backdrop" {
-		what = "Backdrop/0" // the first background: replaced, not added to
+		what = "Backdrop/0"
+		var err error
+		if before, err = m.backdrops(ctx, item); err != nil {
+			log.Printf("%s item %s: could not list its backgrounds, so the new one may not be put first: %v", m.name, item, err)
+			before = nil
+		}
 	}
 	ctype := "image/jpeg"
 	if bytes.HasPrefix(pic, []byte("\x89PNG")) {
@@ -310,6 +319,64 @@ func (m *mbServer) upload(ctx context.Context, item, art string, pic []byte) err
 	err := m.do(ctx, http.MethodPost, "/Items/"+url.PathEscape(item)+"/Images/"+what, body, ctype, nil)
 	if err != nil {
 		m.note(err)
+		return err
 	}
-	return err
+	if art == "backdrop" && before != nil {
+		if err := m.toFront(ctx, item, before); err != nil {
+			// The picture is there; it is said, not sent again (that would add another).
+			log.Printf("%s item %s: the new background was saved but could not be put first: %v", m.name, item, err)
+		}
+	}
+	return nil
+}
+
+// mbImage is one of an item's pictures, as Emby and Jellyfin list them.
+type mbImage struct {
+	ImageType  string `json:"ImageType"`
+	ImageIndex *int   `json:"ImageIndex"`
+	Path       string `json:"Path"`
+}
+
+// backdrops lists an item's backgrounds, first first.
+func (m *mbServer) backdrops(ctx context.Context, item string) ([]mbImage, error) {
+	var all []mbImage
+	if err := m.do(ctx, http.MethodGet, "/Items/"+url.PathEscape(item)+"/Images", nil, "", &all); err != nil {
+		return nil, err
+	}
+	var out []mbImage
+	for _, im := range all {
+		if im.ImageType == "Backdrop" {
+			out = append(out, im)
+		}
+	}
+	return out, nil
+}
+
+// toFront moves the background that wasn't there before (before) to the
+// front. One that replaced the first in place leaves nothing to move.
+func (m *mbServer) toFront(ctx context.Context, item string, before []mbImage) error {
+	after, err := m.backdrops(ctx, item)
+	if err != nil {
+		return err
+	}
+	had := map[string]bool{}
+	for _, im := range before {
+		had[im.Path] = true
+	}
+	at := -1
+	for i, im := range after {
+		if im.Path != "" && !had[im.Path] {
+			at = i
+			if im.ImageIndex != nil {
+				at = *im.ImageIndex
+			}
+		}
+	}
+	if at == -1 && len(after) > len(before) {
+		at = len(after) - 1 // added, though the paths don't say which: the last
+	}
+	if at <= 0 {
+		return nil
+	}
+	return m.do(ctx, http.MethodPost, "/Items/"+url.PathEscape(item)+"/Images/Backdrop/"+strconv.Itoa(at)+"/Index?newIndex=0", nil, "", nil)
 }

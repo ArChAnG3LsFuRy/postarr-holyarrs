@@ -186,8 +186,9 @@ type choice struct {
 	Sent map[string]string `json:"sent,omitempty"`
 	// BackSent is the background each other media server (Emby, Jellyfin)
 	// was given, by the server's id, so one set up after the background was
-	// picked still gets it.
-	BackSent map[string]string `json:"back_sent,omitempty"`
+	// picked still gets it. It is kept under a new name since backgrounds
+	// are put first there: ones sent before, which Jellyfin put last, go once more.
+	BackSent map[string]string `json:"back_first,omitempty"`
 	// Hub is the name HolyArrs filed the poster sent from here under, so a
 	// poster HolyArrs swaps on its own (when it refreshes a title) is noticed.
 	// Empty when not known yet; "-" when HolyArrs doesn't say.
