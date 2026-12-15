@@ -1313,3 +1313,152 @@ func TestHolyArrsSwapNoticed(t *testing.T) {
 		plexSrv.Close()
 	}
 }
+
+// A title in Plex twice (an HD and a 4K library): both copies get the poster,
+// both are locked, and HolyArrs showing either copy's picture is accepted.
+// Before, only one copy was sent to, and HolyArrs, which takes the first,
+// could show the other's poster.
+func TestPlexCopies(t *testing.T) {
+	var hubSends int
+	names := map[string]string{}
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/artwork"):
+			var b struct {
+				ID    int64  `json:"title_id"`
+				Kind  string `json:"kind"`
+				Image string `json:"image"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			pic, _ := base64.StdEncoding.DecodeString(b.Image)
+			if b.Kind == "poster" {
+				names[strconv.FormatInt(b.ID, 10)] = hubArtName(pic)
+				hubSends++
+			}
+			_, _ = io.WriteString(w, `{}`)
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/api/v1/titles/") && !strings.Contains(r.URL.Path[15:], "/"):
+			id := r.URL.Path[15:]
+			fmt.Fprintf(w, `{"id":%s,"kind":"movie","artwork":["poster:%s.jpg"],"files":[{"resolution":1080}]}`, id, names[id])
+		default:
+			_, _ = io.WriteString(w, `{}`)
+		}
+	}))
+	defer hubSrv.Close()
+	// Item 10 (library 1, HD) and item 20 (library 2, 4K) are the same movie.
+	type item struct {
+		sec   string
+		thumb string
+		own   bool // the poster in use was uploaded
+		n     int
+	}
+	items := map[string]*item{"10": {sec: "1", thumb: "/library/metadata/10/thumb/0"}, "20": {sec: "2", thumb: "/library/metadata/20/thumb/0"}}
+	var sent, locks []string
+	refuse := "" // an item Plex refuses to answer about
+	plexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/library/metadata/"), "/")
+		switch {
+		case refuse != "" && strings.HasPrefix(r.URL.Path, "/library/metadata/"+refuse):
+			w.WriteHeader(403)
+			_, _ = io.WriteString(w, "<html><body><h1>403 Forbidden</h1></body></html>")
+		case r.URL.Path == "/library/sections":
+			_, _ = io.WriteString(w, `{"MediaContainer":{"Directory":[{"key":"1","type":"movie"},{"key":"2","type":"movie"}]}}`)
+		case r.Method == "PUT":
+			locks = append(locks, r.URL.Path+"?"+r.URL.RawQuery)
+		case strings.HasPrefix(r.URL.Path, "/library/sections/") && strings.HasSuffix(r.URL.Path, "/all"):
+			k := map[string]string{"/library/sections/1/all": "10", "/library/sections/2/all": "20"}[r.URL.Path]
+			fmt.Fprintf(w, `{"MediaContainer":{"Metadata":[{"ratingKey":%q,"type":"movie","thumb":%q,"Guid":[{"id":"tmdb://348"}]}]}}`, k, items[k].thumb)
+		case r.URL.Path == "/photo/:/transcode":
+			_, _ = io.WriteString(w, "Plex's copy of "+r.URL.Query().Get("url"))
+		case len(parts) >= 1 && items[parts[0]] != nil:
+			it := items[parts[0]]
+			switch {
+			case len(parts) == 2 && r.Method == "POST":
+				sent = append(sent, parts[0])
+				it.n++
+				it.thumb, it.own = "/library/metadata/"+parts[0]+"/thumb/"+strconv.Itoa(it.n), true
+			case len(parts) == 2:
+				fmt.Fprintf(w, `{"MediaContainer":{"Metadata":[{"ratingKey":"upload://posters/x","selected":%v},{"ratingKey":"metadata://posters/y","selected":%v}]}}`, it.own, !it.own)
+			default:
+				fmt.Fprintf(w, `{"MediaContainer":{"Metadata":[{"ratingKey":%q,"type":"movie","librarySectionID":%s,"thumb":%q}]}}`, parts[0], it.sec, it.thumb)
+			}
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer plexSrv.Close()
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 600, 900)), nil); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	a := &app{tmdb: newTMDB("k", ""), jobs: map[string]*applyJob{}, st: openStore(dir), data: dir, hub: newHub(hubSrv.URL, "x"), ctx: context.Background(),
+		pending: map[int64]bool{}, qcache: map[int64]qEntry{}, plex: newPlex(plexSrv.URL, "tok"), more: newExtra("", "")}
+	a.plex.bad = ""
+	a.tmdb.c = &http.Client{Transport: fakePictures{buf.Bytes()}}
+	a.st.setLayout(layout{})
+	ctx := context.Background()
+	alien := title{ID: 1, Kind: "movie", Name: "Alien", TMDB: 348}
+	check := func(step string, wantHub int, wantSent, wantLocks string) {
+		t.Helper()
+		a.qcache = map[int64]qEntry{}
+		_ = a.plex.load(ctx, true)
+		if _, err := a.syncOne(ctx, alien, false); err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		if hubSends != wantHub || strings.Join(sent, ",") != wantSent || fmt.Sprint(len(locks)) != wantLocks {
+			t.Fatalf("%s: %d to HolyArrs (want %d), sent to Plex items %v (want %s), %d locks (want %s)", step, hubSends, wantHub, sent, wantSent, len(locks), wantLocks)
+		}
+	}
+	if k, _ := a.plex.find(ctx, alien); k != "10" {
+		t.Fatalf("the first copy should be the one found, got %q", k)
+	}
+
+	// A new pick goes to both copies, each locked in its own library.
+	a.st.change(func(s *saved) { s.Choices["1"] = choice{Poster: "picked.jpg"} })
+	check("first send", 1, "10,20", "2")
+	if fmt.Sprint(locks) != "[/library/sections/1/all?id=10&thumb.locked=1&type=1 /library/sections/2/all?id=20&thumb.locked=1&type=1]" {
+		t.Fatalf("locks: %v", locks)
+	}
+	if m := a.st.chosen(1).PlexMark; m != items["10"].thumb+" "+items["20"].thumb {
+		t.Fatalf("marks: %q", m)
+	}
+	check("nothing changed", 1, "10,20", "2")
+	// HolyArrs shows its copy of the second item's poster: accepted.
+	names["1"] = hubArtName([]byte("Plex's copy of " + items["20"].thumb))
+	check("HolyArrs shows the 4K copy's picture", 1, "10,20", "2")
+	if a.st.chosen(1).Hub != names["1"] {
+		t.Fatal("the copy's name was not learnt")
+	}
+
+	// As left by the version before this one: Postarr's poster on the last
+	// copy only, its address kept; the first copy still has Plex's own.
+	sent, locks = nil, nil
+	items["10"].own, items["10"].thumb = false, "/library/metadata/10/thumb/77"
+	a.st.change(func(s *saved) { c := s.Choices["1"]; c.PlexMark = items["20"].thumb; s.Choices["1"] = c })
+	check("the copy that never had it", 1, "10,20", "2")
+	check("settled", 1, "10,20", "2")
+
+	// Plex refusing to answer about one copy: said in the log with Plex's own
+	// words, nothing is sent, and the next check asks again.
+	sent, locks = nil, nil
+	a.st.change(func(s *saved) { c := s.Choices["1"]; c.PlexMark = ""; s.Choices["1"] = c })
+	refuse = "20"
+	check("Plex refuses item 20", 1, "", "1")
+	if a.st.chosen(1).PlexMark != "" {
+		t.Fatal("an address was kept though one copy could not be checked")
+	}
+	refuse = ""
+	check("Plex answers again", 1, "", "3")
+	if m := a.st.chosen(1).PlexMark; m != items["10"].thumb+" "+items["20"].thumb {
+		t.Fatalf("marks after: %q", m)
+	}
+	// The error says which call it was and what Plex said, without tags.
+	refuse = "20"
+	_, _, err := a.plex.usesUpload(ctx, "20")
+	if err == nil || !strings.Contains(err.Error(), "Plex refused GET /library/metadata/20/posters (403: 403 Forbidden)") {
+		t.Fatalf("the refusal: %v", err)
+	}
+	if got := brief([]byte(strings.Repeat("word ", 40))); len(got) > 2+100+5 {
+		t.Fatalf("brief is too long: %d", len(got))
+	}
+}

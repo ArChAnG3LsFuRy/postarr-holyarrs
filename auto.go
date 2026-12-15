@@ -63,11 +63,13 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		}
 		sig = signature(file, q, lay)
 	}
-	// Where the title is in Plex, when Plex is set up and has it.
-	var plexKey string
+	// Where the title is in Plex, when Plex is set up and has it: every copy
+	// (an HD and a 4K library, say) gets the picture.
+	var plexKeys []string
 	if a.plex.on() {
-		plexKey, _ = a.plex.find(ctx, t)
+		plexKeys, _ = a.plex.findAll(ctx, t)
 	}
+	inPlex := len(plexKeys) > 0
 	c := a.st.chosen(t.ID)
 	// A poster brought over from the Postarr app is in Plex already: only
 	// HolyArrs needs it, and Plex's copy stays until something changes.
@@ -79,8 +81,8 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 	// Plex can swap a poster too, when it refreshes an item whose poster isn't
 	// locked; it is sent again then.
 	plexSwapped := false
-	if art == "poster" && plexKey != "" && !force && !adopt && c.Poster == file && c.PlexSig == sig {
-		plexSwapped = a.plexSwapped(ctx, t, plexKey, c)
+	if art == "poster" && inPlex && !force && !adopt && c.Poster == file && c.PlexSig == sig {
+		plexSwapped = a.plexSwapped(ctx, t, plexKeys, c)
 	}
 	swapped := false
 	if hubRead && len(hubArt) == 0 {
@@ -97,10 +99,17 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		// With "Keep pictures the same" on, HolyArrs shows Plex's copy of the
 		// poster sent there from here: the same picture, filed under another
 		// name. That is kept, and its name learnt, rather than sent over.
-		if swapped && plexKey != "" && !plexSwapped && !adopt && c.PlexSig == sig {
-			if name, err := a.plex.copyName(ctx, plexKey); err == nil && slices.Contains(hubArt, name) {
-				a.st.setHub(t.ID, name)
-				swapped = false
+		// Every copy in Plex has this poster, so HolyArrs' may come from any.
+		if swapped && inPlex && !plexSwapped && !adopt && c.PlexSig == sig {
+			for _, key := range plexKeys {
+				name, err := a.plex.copyName(ctx, key)
+				if err != nil {
+					log.Printf("%s: could not read Plex's copy of the poster (item %s): %v", t.Name, key, err)
+				} else if slices.Contains(hubArt, name) {
+					a.st.setHub(t.ID, name)
+					swapped = false
+					break
+				}
 			}
 		}
 		if swapped && c.Hub != "" {
@@ -108,7 +117,7 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		}
 	}
 	toHub := force || art != "poster" || c.Poster != file || c.Sig != sig || swapped
-	toPlex := plexKey != "" && !adopt && (force || art != "poster" || c.Poster != file || c.PlexSig != sig || plexSwapped)
+	toPlex := inPlex && !adopt && (force || art != "poster" || c.Poster != file || c.PlexSig != sig || plexSwapped)
 	// The other media servers that have the title and not yet this picture.
 	var others []dest
 	for _, s := range a.serversOn() {
@@ -154,19 +163,27 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		if toHub {
 			where = append(where, "HolyArrs")
 		}
-		plexMark, sentPlex := "", false
+		// Plex counts as having it only when every copy does; otherwise all
+		// are sent again at the next check.
+		var marks []string
 		if toPlex {
-			if plexMark, err = a.plex.upload(ctx, plexKey, art, pic); err != nil {
-				log.Printf("%s: the %s could not be sent to Plex: %v", t.Name, art, err)
-				plexSig = ""
-			} else {
-				plexSig, sentPlex = sig, true
+			plexSig = sig
+			for _, key := range plexKeys {
+				mark, err := a.plex.upload(ctx, key, art, pic)
+				if err != nil {
+					log.Printf("%s: the %s could not be sent to Plex (item %s): %v", t.Name, art, key, err)
+					plexSig = ""
+					continue
+				}
+				marks = append(marks, mark)
+			}
+			if len(marks) > 0 {
 				where = append(where, "Plex")
 			}
 		}
 		a.st.choose(t.ID, art, file, auto, sig, plexSig)
-		if sentPlex && art == "poster" {
-			a.st.setPlexMark(t.ID, plexMark)
+		if toPlex && art == "poster" {
+			a.st.setPlexMark(t.ID, joinMarks(marks, len(plexKeys)))
 		}
 		if toHub && art == "poster" {
 			a.st.setHub(t.ID, a.confirmHub(ctx, t, hubName))
@@ -221,37 +238,62 @@ func (a *app) confirmHub(ctx context.Context, t title, name string) string {
 	return "-"
 }
 
-// plexSwapped says whether Plex has put another poster on an item that was
-// given this title's poster from here. Plex gives a poster a new address when
-// it changes, so the address in Plex's list is compared first; only when that
-// differs from the one kept, or none is kept yet, is Plex asked whether the
-// poster it uses is an uploaded one. A poster still in place is locked the
-// first time, for one sent before pictures were locked.
-func (a *app) plexSwapped(ctx context.Context, t title, key string, c choice) bool {
-	if c.PlexMark != "" {
-		if cur := a.plex.mark(key); cur == "" || cur == c.PlexMark {
+// joinMarks keeps the addresses Plex shows a poster under, one per copy of
+// the title in Plex. When any is missing none are kept, so the next check
+// looks at every copy again.
+func joinMarks(marks []string, want int) string {
+	if len(marks) != want || slices.Contains(marks, "") {
+		return ""
+	}
+	return strings.Join(marks, " ")
+}
+
+// plexSwapped says whether Plex has put another poster on any copy of a
+// title that was given this title's poster from here. Plex gives a poster a
+// new address when it changes, so the addresses in Plex's list are compared
+// first; only when one differs from the one kept, or none are kept for these
+// copies yet, is Plex asked whether the poster each uses is an uploaded one.
+// Posters still in place are locked the first time, for ones sent before
+// pictures were locked; a copy that never had it (one in a second library,
+// before every copy was sent to) has Plex's own, and gets it.
+func (a *app) plexSwapped(ctx context.Context, t title, keys []string, c choice) bool {
+	was := strings.Fields(c.PlexMark)
+	if len(was) == len(keys) {
+		same := true
+		for i, key := range keys {
+			if cur := a.plex.mark(key); cur != "" && cur != was[i] {
+				same = false
+				break
+			}
+		}
+		if same {
 			return false
 		}
 	}
-	up, mark, err := a.plex.usesUpload(ctx, key)
-	if err != nil {
-		return false // can't tell now; the next check asks again
-	}
-	if !up {
-		log.Printf("%s: Plex had put another poster on it; sending this one again", t.Name)
-		return true
-	}
-	if c.PlexMark == "" {
-		it, err := a.plex.meta(ctx, key)
-		if err == nil {
-			err = a.plex.lock(ctx, it, "poster")
-		}
+	marks := make([]string, 0, len(keys))
+	for _, key := range keys {
+		up, mark, err := a.plex.usesUpload(ctx, key)
 		if err != nil {
-			log.Printf("%s: its poster in Plex could not be locked: %v", t.Name, err)
-			return false // the next check tries again
+			log.Printf("%s: could not see which poster Plex item %s uses: %v", t.Name, key, err)
+			return false // can't tell now; the next check asks again
 		}
+		if !up {
+			log.Printf("%s: Plex had put another poster on it (item %s); sending this one again", t.Name, key)
+			return true
+		}
+		if len(was) != len(keys) {
+			it, err := a.plex.meta(ctx, key)
+			if err == nil {
+				err = a.plex.lock(ctx, it, "poster")
+			}
+			if err != nil {
+				log.Printf("%s: its poster in Plex (item %s) could not be locked: %v", t.Name, key, err)
+				return false // the next check tries again
+			}
+		}
+		marks = append(marks, mark)
 	}
-	a.st.setPlexMark(t.ID, mark)
+	a.st.setPlexMark(t.ID, joinMarks(marks, len(keys)))
 	return false
 }
 

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,11 +29,12 @@ type plex struct {
 	c     *http.Client
 
 	mu      sync.Mutex
-	index   map[string]string // "movie:tmdb:123" or "show:imdb:tt1" -> ratingKey
-	back    map[string]int64  // a movie's ratingKey -> its TMDB id
-	marks   map[string]string // a movie's or show's ratingKey -> the address of the poster Plex shows
-	secs    []string          // the movie and show libraries
-	colls   []collection      // the collections, kept for a few minutes
+	index   map[string]string   // "movie:tmdb:123" or "show:imdb:tt1" -> ratingKey (the first copy)
+	copies  map[string][]string // the same -> every copy of the title, in library order
+	back    map[string]int64    // a movie's ratingKey -> its TMDB id
+	marks   map[string]string   // a movie's or show's ratingKey -> the address of the poster Plex shows
+	secs    []string            // the movie and show libraries
+	colls   []collection        // the collections, kept for a few minutes
 	collAt  time.Time
 	read    time.Time
 	status  string // the last problem, in words; empty when all is well
@@ -80,13 +82,16 @@ func (p *plex) do(ctx context.Context, method, path string, body []byte, ctype s
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	// Which call it was, for the log: the address within Plex, without the
+	// part after "?" (the token is never there, but nothing else is needed).
+	call := method + " " + strings.SplitN(path, "?", 2)[0]
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized:
 		return errors.New("Plex did not accept the token")
 	case resp.StatusCode == http.StatusForbidden:
-		return errors.New("the call to Plex was refused; add the Plex name and port under Also allow your own server (Plugins, Postarr), or check the token is the server owner's")
+		return fmt.Errorf("Plex refused %s (403%s); if every call to Plex is refused, add the Plex name and port under Also allow your own server (Plugins, Postarr), or check the token is the server owner's", call, brief(raw))
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
-		return fmt.Errorf("Plex answered %d", resp.StatusCode)
+		return fmt.Errorf("Plex answered %d to %s%s", resp.StatusCode, call, brief(raw))
 	}
 	if b, ok := out.(*[]byte); ok {
 		*b = raw // a picture, as Plex sent it
@@ -199,6 +204,7 @@ func (p *plex) load(ctx context.Context, force bool) error {
 		return err
 	}
 	idx := map[string]string{}
+	copies := map[string][]string{}
 	back := map[string]int64{}
 	marks := map[string]string{}
 	var keys []string
@@ -216,7 +222,16 @@ func (p *plex) load(ctx context.Context, force bool) error {
 			marks[m.RatingKey] = m.Thumb
 			for _, g := range m.IDs {
 				if src, id, ok := strings.Cut(g, "://"); ok && (src == "tmdb" || src == "imdb") {
-					idx[d.Type+":"+src+":"+id] = m.RatingKey
+					// A title can be in Plex more than once (an HD and a 4K
+					// library): the first copy is the one used for its file
+					// details, the way HolyArrs does; pictures go to all.
+					k := d.Type + ":" + src + ":" + id
+					if _, ok := idx[k]; !ok {
+						idx[k] = m.RatingKey
+					}
+					if !slices.Contains(copies[k], m.RatingKey) {
+						copies[k] = append(copies[k], m.RatingKey)
+					}
 					if n, err := strconv.ParseInt(id, 10, 64); err == nil && src == "tmdb" && d.Type == "movie" {
 						back[m.RatingKey] = n
 					}
@@ -226,7 +241,7 @@ func (p *plex) load(ctx context.Context, force bool) error {
 	}
 	p.mu.Lock()
 	p.index, p.read, p.status = idx, time.Now(), ""
-	p.back, p.secs, p.marks = back, keys, marks
+	p.back, p.secs, p.marks, p.copies = back, keys, marks, copies
 	p.mu.Unlock()
 	return nil
 }
@@ -298,6 +313,35 @@ func (p *plex) find(ctx context.Context, t title) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// findAll gives every Plex item for a HolyArrs title, the one find gives
+// first; none when Plex hasn't got it.
+func (p *plex) findAll(ctx context.Context, t title) ([]string, error) {
+	if err := p.ready(ctx); err != nil {
+		return nil, err
+	}
+	kind := "movie"
+	if t.Kind != "movie" {
+		kind = "show"
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var keys []string
+	add := func(k string) {
+		for _, rk := range p.copies[k] {
+			if !slices.Contains(keys, rk) {
+				keys = append(keys, rk)
+			}
+		}
+	}
+	if t.TMDB > 0 {
+		add(kind + ":tmdb:" + strconv.FormatInt(t.TMDB, 10))
+	}
+	if t.IMDb != "" {
+		add(kind + ":imdb:" + t.IMDb)
+	}
+	return keys, nil
 }
 
 // seasons lists a show's seasons in Plex: season number -> item.
@@ -427,6 +471,37 @@ func (p *plex) copyName(ctx context.Context, ratingKey string) (string, error) {
 		return "", err
 	}
 	return hubArtName(pic), nil
+}
+
+// brief is the start of an error answer's own words, for the log: plain
+// text only, tags and odd characters left out, at most 100 characters.
+func brief(raw []byte) string {
+	var b strings.Builder
+	in, space := false, false
+	for _, r := range string(raw) {
+		switch {
+		case r == '<':
+			in = true
+		case r == '>':
+			in, space = false, true
+		case in:
+		case r == ' ' || r == '\n' || r == '\r' || r == '\t':
+			space = true
+		case r >= 0x20 && r < 0x7f:
+			if space && b.Len() > 0 {
+				b.WriteByte(' ')
+			}
+			space = false
+			b.WriteRune(r)
+		}
+		if b.Len() >= 100 {
+			break
+		}
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	return ": " + b.String()
 }
 
 // plainText reads a JSON value that may be a string, a number or a yes/no as text.
