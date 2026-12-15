@@ -1350,8 +1350,10 @@ func TestPlexCopies(t *testing.T) {
 		thumb string
 		own   bool // the poster in use was uploaded
 		n     int
+		res   string // its file's resolution, as Plex writes it
+		pic   string // the name of the last picture uploaded to it
 	}
-	items := map[string]*item{"10": {sec: "1", thumb: "/library/metadata/10/thumb/0"}, "20": {sec: "2", thumb: "/library/metadata/20/thumb/0"}}
+	items := map[string]*item{"10": {sec: "1", thumb: "/library/metadata/10/thumb/0", res: "4k"}, "20": {sec: "2", thumb: "/library/metadata/20/thumb/0", res: "1080"}}
 	var sent, locks []string
 	refuse := "" // an item Plex refuses to answer about
 	plexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1373,13 +1375,15 @@ func TestPlexCopies(t *testing.T) {
 			it := items[parts[0]]
 			switch {
 			case len(parts) == 2 && r.Method == "POST":
+				b, _ := io.ReadAll(r.Body)
+				it.pic = hubArtName(b)
 				sent = append(sent, parts[0])
 				it.n++
 				it.thumb, it.own = "/library/metadata/"+parts[0]+"/thumb/"+strconv.Itoa(it.n), true
 			case len(parts) == 2:
 				fmt.Fprintf(w, `{"MediaContainer":{"Metadata":[{"ratingKey":"upload://posters/x","selected":%v},{"ratingKey":"metadata://posters/y","selected":%v}]}}`, it.own, !it.own)
 			default:
-				fmt.Fprintf(w, `{"MediaContainer":{"Metadata":[{"ratingKey":%q,"type":"movie","librarySectionID":%s,"thumb":%q}]}}`, parts[0], it.sec, it.thumb)
+				fmt.Fprintf(w, `{"MediaContainer":{"Metadata":[{"ratingKey":%q,"type":"movie","librarySectionID":%s,"thumb":%q,"Media":[{"videoResolution":%q}]}]}}`, parts[0], it.sec, it.thumb, it.res)
 			}
 		default:
 			w.WriteHeader(404)
@@ -1438,20 +1442,51 @@ func TestPlexCopies(t *testing.T) {
 	check("the copy that never had it", 1, "10,20", "2")
 	check("settled", 1, "10,20", "2")
 
-	// Plex refusing to answer about one copy: said in the log with Plex's own
-	// words, nothing is sent, and the next check asks again.
+	// With no record of which copies have it, the uploaded posters on them
+	// can't be trusted to be this one, so every copy gets it again. Plex
+	// refusing one copy: said in the log with Plex's own words, and that copy
+	// (with the rest) is tried again at the next check.
 	sent, locks = nil, nil
 	a.st.change(func(s *saved) { c := s.Choices["1"]; c.PlexMark = ""; s.Choices["1"] = c })
 	refuse = "20"
-	check("Plex refuses item 20", 1, "", "1")
-	if a.st.chosen(1).PlexMark != "" {
-		t.Fatal("an address was kept though one copy could not be checked")
+	check("Plex refuses item 20", 1, "10", "1")
+	if c := a.st.chosen(1); c.PlexMark != "" || c.PlexSig != "" {
+		t.Fatalf("Plex counted as having it though one copy was refused: %+v", c)
 	}
 	refuse = ""
-	check("Plex answers again", 1, "", "3")
+	check("Plex answers again", 1, "10,10,20", "3")
 	if m := a.st.chosen(1).PlexMark; m != items["10"].thumb+" "+items["20"].thumb {
 		t.Fatalf("marks after: %q", m)
 	}
+	// With a resolution badge, each copy is drawn with its own file: the 4K
+	// copy and the HD copy get different pictures, HolyArrs the title's best.
+	sent, locks = nil, nil
+	a.st.setLayout(layout{Resolution: badgeCfg{On: true, X: 0.04, Y: 0.05}})
+	check("badges on", 2, "10,20", "2")
+	if items["10"].pic == items["20"].pic || items["10"].pic == "" {
+		t.Fatal("both copies got the same picture, though their files differ")
+	}
+	c := a.st.chosen(1)
+	if !strings.Contains(c.PlexSig, "+") || c.PlexSig == c.Sig {
+		t.Fatalf("what Plex has should name each copy: %q (HolyArrs %q)", c.PlexSig, c.Sig)
+	}
+	check("badges settled", 2, "10,20", "2")
+	// HolyArrs showing the HD copy's picture is accepted.
+	names["1"] = hubArtName([]byte("Plex's copy of " + items["20"].thumb))
+	check("HolyArrs shows the HD copy", 2, "10,20", "2")
+	// The HD copy is replaced by a 4K file: only then is it drawn again.
+	items["20"].res = "4k"
+	check("a copy's file changed", 2, "10,20,10,20", "4")
+	if items["10"].pic != items["20"].pic {
+		t.Fatal("two 4K copies should now have the same picture")
+	}
+	// Badges off again: a new picture everywhere, the same on every copy.
+	a.st.setLayout(layout{})
+	check("badges off", 3, "10,20,10,20,10,20", "6")
+	if items["10"].pic != items["20"].pic {
+		t.Fatal("with no badges every copy should have the same picture")
+	}
+
 	// The error says which call it was and what Plex said, without tags.
 	refuse = "20"
 	_, _, err := a.plex.usesUpload(ctx, "20")

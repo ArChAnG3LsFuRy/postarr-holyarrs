@@ -70,6 +70,10 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		plexKeys, _ = a.plex.findAll(ctx, t)
 	}
 	inPlex := len(plexKeys) > 0
+	// A title in Plex more than once gets the same picture on each copy, with
+	// each copy's own file on its badges (4K on the 4K copy, 1080p on the HD
+	// one). plexWant says what Plex as a whole should then have.
+	copyQ, plexWant := a.copyQualities(ctx, t, art, plexKeys, q, lay, file, sig)
 	c := a.st.chosen(t.ID)
 	// A poster brought over from the Postarr app is in Plex already: only
 	// HolyArrs needs it, and Plex's copy stays until something changes.
@@ -81,7 +85,7 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 	// Plex can swap a poster too, when it refreshes an item whose poster isn't
 	// locked; it is sent again then.
 	plexSwapped := false
-	if art == "poster" && inPlex && !force && !adopt && c.Poster == file && c.PlexSig == sig {
+	if art == "poster" && inPlex && !force && !adopt && c.Poster == file && c.PlexSig == plexWant {
 		plexSwapped = a.plexSwapped(ctx, t, plexKeys, c)
 	}
 	swapped := false
@@ -100,7 +104,7 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		// poster sent there from here: the same picture, filed under another
 		// name. That is kept, and its name learnt, rather than sent over.
 		// Every copy in Plex has this poster, so HolyArrs' may come from any.
-		if swapped && inPlex && !plexSwapped && !adopt && c.PlexSig == sig {
+		if swapped && inPlex && !plexSwapped && !adopt && c.PlexSig == plexWant {
 			for _, key := range plexKeys {
 				name, err := a.plex.copyName(ctx, key)
 				if err != nil {
@@ -117,7 +121,7 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		}
 	}
 	toHub := force || art != "poster" || c.Poster != file || c.Sig != sig || swapped
-	toPlex := inPlex && !adopt && (force || art != "poster" || c.Poster != file || c.PlexSig != sig || plexSwapped)
+	toPlex := inPlex && !adopt && (force || art != "poster" || c.Poster != file || c.PlexSig != plexWant || plexSwapped)
 	// The other media servers that have the title and not yet this picture.
 	var others []dest
 	for _, s := range a.serversOn() {
@@ -136,9 +140,10 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 	}
 	var last error
 	for _, size := range []string{"original", small} {
-		pic, err := a.grab(ctx, size, file, 20<<20)
+		base, err := a.grab(ctx, size, file, 20<<20)
+		var pic []byte
 		if err == nil {
-			pic, err = addBadges(pic, q, lay, art == "poster")
+			pic, err = addBadges(base, q, lay, art == "poster")
 		}
 		var hubName string
 		if err == nil && toHub {
@@ -158,7 +163,7 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		plexSig := c.PlexSig
 		var where []string
 		if adopt {
-			plexSig = sig
+			plexSig = plexWant
 		}
 		if toHub {
 			where = append(where, "HolyArrs")
@@ -167,9 +172,17 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		// are sent again at the next check.
 		var marks []string
 		if toPlex {
-			plexSig = sig
-			for _, key := range plexKeys {
-				mark, err := a.plex.upload(ctx, key, art, pic)
+			plexSig = plexWant
+			for i, key := range plexKeys {
+				forPlex := pic
+				if copyQ != nil {
+					if forPlex, err = addBadges(base, copyQ[i], lay, art == "poster"); err != nil {
+						log.Printf("%s: the %s for Plex item %s could not be drawn: %v", t.Name, art, key, err)
+						plexSig = ""
+						continue
+					}
+				}
+				mark, err := a.plex.upload(ctx, key, art, forPlex)
 				if err != nil {
 					log.Printf("%s: the %s could not be sent to Plex (item %s): %v", t.Name, art, key, err)
 					plexSig = ""
@@ -238,6 +251,31 @@ func (a *app) confirmHub(ctx context.Context, t title, name string) string {
 	return "-"
 }
 
+// copyQualities gives, for a title in Plex more than once, each copy's
+// quality for its badges: HolyArrs' quality with the copy's own file in place
+// of the best one. It also gives what Plex as a whole should have: sig for a
+// title in Plex once (or with no badges to tell the copies apart), and every
+// copy's signature otherwise, so a copy whose file changes is drawn again.
+func (a *app) copyQualities(ctx context.Context, t title, art string, keys []string, q quality, lay layout, file, sig string) ([]quality, string) {
+	if art != "poster" || len(keys) < 2 || !lay.any() {
+		return nil, sig
+	}
+	qs := make([]quality, len(keys))
+	sigs := make([]string, len(keys))
+	for i, key := range keys {
+		qs[i] = q
+		f, err := a.plex.fileQuality(ctx, key, t.Kind == "movie")
+		switch {
+		case err != nil:
+			log.Printf("%s: could not read the file details of Plex item %s; it gets the title's best: %v", t.Name, key, err)
+		case f.Resolution > 0:
+			qs[i].Resolution, qs[i].HDR, qs[i].Audio, qs[i].Atmos = f.Resolution, f.HDR, f.Audio, f.Atmos
+		}
+		sigs[i] = signature(file, qs[i], lay)
+	}
+	return qs, strings.Join(sigs, "+")
+}
+
 // joinMarks keeps the addresses Plex shows a poster under, one per copy of
 // the title in Plex. When any is missing none are kept, so the next check
 // looks at every copy again.
@@ -279,6 +317,12 @@ func (a *app) plexSwapped(ctx context.Context, t title, keys []string, c choice)
 		}
 		if !up {
 			log.Printf("%s: Plex had put another poster on it (item %s); sending this one again", t.Name, key)
+			return true
+		}
+		// An uploaded poster on a copy with no record of being sent to (a
+		// copy added since) may be an older one: it is sent again.
+		if len(keys) > 1 && len(was) != len(keys) {
+			log.Printf("%s: a copy in Plex (item %s) may not have this poster; sending it to every copy", t.Name, key)
 			return true
 		}
 		if len(was) != len(keys) {
