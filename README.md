@@ -26,6 +26,10 @@ This is the HolyArrs plugin version of [Postarr](https://github.com/ArChAnG3LsFu
 
 It reads no folders. It keeps your choices, badge layout and a small picture cache in its own data folder.
 
+## Support
+
+Questions, problems or ideas: [open an issue](https://github.com/ArChAnG3LsFuRy/postarr-holyarrs/issues), or email postarr.plugin@gmail.com.
+
 ## Build
 
 ```sh
