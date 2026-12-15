@@ -193,6 +193,11 @@ type choice struct {
 	// poster HolyArrs swaps on its own (when it refreshes a title) is noticed.
 	// Empty when not known yet; "-" when HolyArrs doesn't say.
 	Hub string `json:"hub,omitempty"`
+	// PlexOwn is a poster of its own for one version of the title in Plex,
+	// by the Plex item's ratingKey, for a title in Plex more than once (an HD
+	// and a 4K library). Only Plex keeps a poster per version; HolyArrs,
+	// Emby and Jellyfin have Poster.
+	PlexOwn map[string]string `json:"plex_own,omitempty"`
 	// Seasons are the season posters sent to the media servers, by season number.
 	Seasons map[string]seasonPick `json:"seasons,omitempty"`
 }
@@ -335,6 +340,30 @@ func (st *store) setBackSent(titleID int64, server, file string) {
 		}
 	}
 	c.BackSent = sent
+	st.s.Choices[k] = c
+	st.write()
+}
+
+// setPlexOwn gives one version of a title in Plex a poster of its own, or,
+// with file "", gives it back the title's poster.
+func (st *store) setPlexOwn(titleID int64, key, file string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	k := strconv.FormatInt(titleID, 10)
+	c := st.s.Choices[k]
+	own := map[string]string{}
+	for v, f := range c.PlexOwn {
+		if v != key {
+			own[v] = f
+		}
+	}
+	if file != "" {
+		own[key] = file
+	}
+	if len(own) == 0 {
+		own = nil
+	}
+	c.PlexOwn = own
 	st.s.Choices[k] = c
 	st.write()
 }

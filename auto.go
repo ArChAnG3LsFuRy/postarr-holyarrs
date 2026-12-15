@@ -70,11 +70,12 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		plexKeys, _ = a.plex.findAll(ctx, t)
 	}
 	inPlex := len(plexKeys) > 0
-	// A title in Plex more than once gets the same picture on each copy, with
-	// each copy's own file on its badges (4K on the 4K copy, 1080p on the HD
-	// one). plexWant says what Plex as a whole should then have.
-	copyQ, plexWant := a.copyQualities(ctx, t, art, plexKeys, q, lay, file, sig)
 	c := a.st.chosen(t.ID)
+	// A title in Plex more than once gets the same picture on each copy (or
+	// the one picked for that version), with each copy's own file on its
+	// badges (4K on the 4K copy, 1080p on the HD one). plexWant says what
+	// Plex as a whole should then have.
+	copies, plexWant := a.copyPlan(ctx, t, art, plexKeys, q, lay, file, sig, c.PlexOwn)
 	// A poster brought over from the Postarr app is in Plex already: only
 	// HolyArrs needs it, and Plex's copy stays until something changes.
 	adopt := art == "poster" && !force && c.Adopt && c.Poster == file
@@ -169,14 +170,45 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 			where = append(where, "HolyArrs")
 		}
 		// Plex counts as having it only when every copy does; otherwise all
-		// are sent again at the next check.
-		var marks []string
+		// are sent again at the next check. A copy that has what it should
+		// (one with a poster of its own, when the title's poster changes) is
+		// left as it is.
+		marks := make([]string, len(plexKeys))
+		if was := strings.Fields(c.PlexMark); len(was) == len(plexKeys) {
+			copy(marks, was)
+		}
 		if toPlex {
 			plexSig = plexWant
+			oldSigs := strings.Split(c.PlexSig, "+")
+			// One signature for a title in Plex more than once: every copy has that.
+			if len(oldSigs) == 1 && len(plexKeys) > 1 {
+				for len(oldSigs) < len(plexKeys) {
+					oldSigs = append(oldSigs, oldSigs[0])
+				}
+			}
+			bases := map[string][]byte{file: base}
+			sentAny := false
 			for i, key := range plexKeys {
 				forPlex := pic
-				if copyQ != nil {
-					if forPlex, err = addBadges(base, copyQ[i], lay, art == "poster"); err != nil {
+				want := sig
+				if copies != nil {
+					want = copies[i].sig
+				}
+				if art == "poster" && !force && !plexSwapped && len(oldSigs) == len(plexKeys) && oldSigs[i] == want {
+					continue // this copy has it already
+				}
+				if copies != nil {
+					p := copies[i]
+					b := bases[p.file]
+					if b == nil {
+						if b, err = a.grabEither(ctx, p.file, small); err != nil {
+							log.Printf("%s: the poster for Plex item %s could not be fetched: %v", t.Name, key, err)
+							plexSig = ""
+							continue
+						}
+						bases[p.file] = b
+					}
+					if forPlex, err = addBadges(b, p.q, lay, art == "poster"); err != nil {
 						log.Printf("%s: the %s for Plex item %s could not be drawn: %v", t.Name, art, key, err)
 						plexSig = ""
 						continue
@@ -188,15 +220,18 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 					plexSig = ""
 					continue
 				}
-				marks = append(marks, mark)
+				marks[i], sentAny = mark, true
 			}
-			if len(marks) > 0 {
+			if sentAny {
 				where = append(where, "Plex")
 			}
 		}
 		a.st.choose(t.ID, art, file, auto, sig, plexSig)
 		if toPlex && art == "poster" {
 			a.st.setPlexMark(t.ID, joinMarks(marks, len(plexKeys)))
+		}
+		if toPlex && !toHub && len(others) == 0 && !slices.Contains(where, "Plex") {
+			return false, nil // every copy in Plex had what it should
 		}
 		if toHub && art == "poster" {
 			a.st.setHub(t.ID, a.confirmHub(ctx, t, hubName))
@@ -251,29 +286,63 @@ func (a *app) confirmHub(ctx context.Context, t title, name string) string {
 	return "-"
 }
 
-// copyQualities gives, for a title in Plex more than once, each copy's
-// quality for its badges: HolyArrs' quality with the copy's own file in place
-// of the best one. It also gives what Plex as a whole should have: sig for a
-// title in Plex once (or with no badges to tell the copies apart), and every
-// copy's signature otherwise, so a copy whose file changes is drawn again.
-func (a *app) copyQualities(ctx context.Context, t title, art string, keys []string, q quality, lay layout, file, sig string) ([]quality, string) {
-	if art != "poster" || len(keys) < 2 || !lay.any() {
+// copyPlan is what one copy of a title in Plex gets: its picture, the
+// quality for its badges, and the signature of the two.
+type copyPlan struct {
+	file string
+	q    quality
+	sig  string
+}
+
+// copyPlan works out, for a title in Plex more than once, each copy's
+// poster: the title's, or the one picked for that version (own), with
+// HolyArrs' quality but the copy's own file on its badges. It also gives
+// what Plex as a whole should have: sig for a title in Plex once (or whose
+// copies would all be the same), and every copy's signature otherwise, so a
+// copy whose file or picture changes is drawn again.
+func (a *app) copyPlan(ctx context.Context, t title, art string, keys []string, q quality, lay layout, file, sig string, own map[string]string) ([]copyPlan, string) {
+	if art != "poster" || len(keys) < 2 {
 		return nil, sig
 	}
-	qs := make([]quality, len(keys))
+	mine := false
+	for _, key := range keys {
+		if own[key] != "" {
+			mine = true
+		}
+	}
+	if !lay.any() && !mine {
+		return nil, sig
+	}
+	plan := make([]copyPlan, len(keys))
 	sigs := make([]string, len(keys))
 	for i, key := range keys {
-		qs[i] = q
-		f, err := a.plex.fileQuality(ctx, key, t.Kind == "movie")
-		switch {
-		case err != nil:
-			log.Printf("%s: could not read the file details of Plex item %s; it gets the title's best: %v", t.Name, key, err)
-		case f.Resolution > 0:
-			qs[i].Resolution, qs[i].HDR, qs[i].Audio, qs[i].Atmos = f.Resolution, f.HDR, f.Audio, f.Atmos
+		p := copyPlan{file: file, q: q}
+		if f := own[key]; f != "" {
+			p.file = f
 		}
-		sigs[i] = signature(file, qs[i], lay)
+		if lay.any() {
+			f, err := a.plex.fileQuality(ctx, key, t.Kind == "movie")
+			switch {
+			case err != nil:
+				log.Printf("%s: could not read the file details of Plex item %s; it gets the title's best: %v", t.Name, key, err)
+			case f.Resolution > 0:
+				p.q.Resolution, p.q.HDR, p.q.Audio, p.q.Atmos = f.Resolution, f.HDR, f.Audio, f.Atmos
+			}
+		}
+		p.sig = signature(p.file, p.q, lay)
+		plan[i], sigs[i] = p, p.sig
 	}
-	return qs, strings.Join(sigs, "+")
+	return plan, strings.Join(sigs, "+")
+}
+
+// grabEither gets a picture at its full size, or at a large fixed size when
+// that fails (see draw).
+func (a *app) grabEither(ctx context.Context, file, small string) ([]byte, error) {
+	b, err := a.grab(ctx, "original", file, 20<<20)
+	if err != nil {
+		b, err = a.grab(ctx, small, file, 20<<20)
+	}
+	return b, err
 }
 
 // joinMarks keeps the addresses Plex shows a poster under, one per copy of
@@ -926,4 +995,38 @@ func (a *app) listen(ctx context.Context) {
 			a.mu.Unlock()
 		}
 	}
+}
+
+// drawVersion gives one version of a title in Plex (the Plex item key) a
+// poster of its own, or, with file "", gives it back the title's poster.
+// Only that version in Plex changes; HolyArrs, Emby and Jellyfin keep the
+// title's poster.
+func (a *app) drawVersion(ctx context.Context, t title, key, file string) error {
+	if !a.plex.on() {
+		return errors.New("Plex is not set up")
+	}
+	keys, err := a.plex.findAll(ctx, t)
+	if err != nil {
+		return err
+	}
+	if len(keys) < 2 || !slices.Contains(keys, key) {
+		return errors.New("Plex does not have that version of this title (any more)")
+	}
+	c := a.st.chosen(t.ID)
+	if c.Poster == "" {
+		return errors.New("pick a poster for all versions first")
+	}
+	a.st.setPlexOwn(t.ID, key, file)
+	if _, err := a.draw(ctx, t, "poster", c.Poster, c.Auto, false); err != nil {
+		return err
+	}
+	if c := a.st.chosen(t.ID); c.PlexSig == "" {
+		return errors.New("Plex did not take the poster; it is tried again at the next check")
+	}
+	what := "its own poster"
+	if file == "" {
+		what = "the title's poster again"
+	}
+	log.Printf("%s: the version in %s (Plex item %s) now has %s", t.Name, a.plex.libraryOf(key), key, what)
+	return nil
 }

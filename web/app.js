@@ -100,7 +100,8 @@
     var seasonName = D.season === 0 ? 'Specials' : 'Season ' + D.season;
     var kinds = [['poster', 'Posters'], ['backdrop', 'Backgrounds']];
     if (isSeason) kinds.push([D.art, seasonName]);
-    head.appendChild(tabs(kinds, D.art, function (a) {
+    var isVersion = D.plex_version != null;
+    head.appendChild(tabs(kinds, isVersion ? 'poster' : D.art, function (a) {
       if (a !== D.art) go('pick~' + t.id + '~' + a + '.html' + location.hash);
     }));
     if ((D.seasons || []).length) {
@@ -127,8 +128,37 @@
       head.appendChild(tl);
     }
     app.appendChild(head);
+    // Plex only: a title in Plex more than once (an HD and a 4K library) can
+    // have a poster for each version there.
+    var versionName = '';
+    (D.plex_versions || []).forEach(function (v) { if (v.art === D.art) versionName = v.label; });
+    if ((D.plex_versions || []).length) {
+      var vrow = el('div', 'note');
+      var vl = el('label', '', 'Plex version: ');
+      var vsel = el('select');
+      D.plex_versions.forEach(function (v) {
+        var o = el('option', '', v.label + (v.own ? ' (own poster)' : ''));
+        o.value = v.art;
+        if (v.art === D.art) o.selected = true;
+        vsel.appendChild(o);
+      });
+      vsel.onchange = function () { if (vsel.value !== D.art) go('pick~' + t.id + '~' + vsel.value + '.html' + location.hash); };
+      vl.appendChild(vsel);
+      vrow.appendChild(vl);
+      vrow.appendChild(el('span', '', isVersion
+        ? ' For Plex only: this poster goes to the ' + versionName + ' version in Plex. HolyArrs, Emby and Jellyfin keep the poster for all versions.'
+        : ' For Plex only: this title is in more than one Plex library, and each version there can have a poster of its own. HolyArrs, Emby and Jellyfin always show the poster for all versions.'));
+      if (isVersion && D.own) {
+        var same = el('button', 'plain', 'Same as the others');
+        same.onclick = function () { same.disabled = true; go('same~' + t.id + '~' + D.plex_version + '.html' + location.hash); };
+        vrow.appendChild(same);
+      }
+      app.appendChild(vrow);
+    }
     if (D.error) app.appendChild(el('p', 'note bad', D.error));
-    if (D.saved && isSeason) app.appendChild(el('p', 'note good', 'Saved. Your media server now uses this poster for ' + seasonName + ' of ' + (t.name || 'this show') + '.'));
+    if (D.reset && isVersion) app.appendChild(el('p', 'note good', 'Done. The ' + versionName + ' version in Plex has the poster for all versions again.'));
+    else if (D.saved && isVersion) app.appendChild(el('p', 'note good', 'Saved. Plex now uses this poster for the ' + versionName + ' version of ' + (t.name || 'this title') + ' only.'));
+    else if (D.saved && isSeason) app.appendChild(el('p', 'note good', 'Saved. Your media server now uses this poster for ' + seasonName + ' of ' + (t.name || 'this show') + '.'));
     else if (D.saved) app.appendChild(el('p', 'note good', 'Saved. HolyArrs now uses this ' + (D.art === 'backdrop' ? 'background' : 'poster') + ' for ' + (t.name || 'this title') + '.'));
     if (isSeason && !D.error) app.appendChild(el('p', 'note', 'Season posters are sent to your media server (Plex, Emby or Jellyfin). HolyArrs itself has no season posters.'));
     if (isSeason && D.auto_on && D.current) {
@@ -153,6 +183,7 @@
     }
     var cands = D.candidates || [];
     if (!cands.length && !D.error) app.appendChild(el('p', 'note', 'TMDB has no pictures of this kind for this title.'));
+    if (isVersion && !D.own && D.current && !D.error) app.appendChild(el('p', 'note', 'This version has the poster for all versions (marked In use). Pick another to give it one of its own.'));
     var box = el('div', 'cands' + (D.art === 'backdrop' ? ' wide' : ''));
     cands.forEach(function (c) {
       var inUse = c.file === D.saved || c.file === D.current;

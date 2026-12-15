@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -650,6 +652,21 @@ func TestImportFromPostarr(t *testing.T) {
 }
 
 type fakePictures struct{ jpg []byte }
+
+// filePictures answers each picture address with a picture of its own (a
+// plain colour made from the address), so different files can be told apart.
+type filePictures struct{}
+
+func (filePictures) RoundTrip(r *http.Request) (*http.Response, error) {
+	sum := sha256.Sum256([]byte(path.Base(r.URL.Path)))
+	img := image.NewRGBA(image.Rect(0, 0, 600, 900))
+	for i := 0; i < len(img.Pix); i += 4 {
+		img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = sum[0], sum[1], sum[2], 255
+	}
+	var buf bytes.Buffer
+	_ = jpeg.Encode(&buf, img, nil)
+	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"image/jpeg"}}, Body: io.NopCloser(&buf), Request: r}, nil
+}
 
 func (f fakePictures) RoundTrip(r *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"image/jpeg"}}, Body: io.NopCloser(bytes.NewReader(f.jpg)), Request: r}, nil
@@ -1409,7 +1426,7 @@ func TestPlexCopies(t *testing.T) {
 			w.WriteHeader(403)
 			_, _ = io.WriteString(w, "<html><body><h1>403 Forbidden</h1></body></html>")
 		case r.URL.Path == "/library/sections":
-			_, _ = io.WriteString(w, `{"MediaContainer":{"Directory":[{"key":"1","type":"movie"},{"key":"2","type":"movie"}]}}`)
+			_, _ = io.WriteString(w, `{"MediaContainer":{"Directory":[{"key":"1","type":"movie","title":"Movies"},{"key":"2","type":"movie","title":"Movies 4K"}]}}`)
 		case r.Method == "PUT":
 			locks = append(locks, r.URL.Path+"?"+r.URL.RawQuery)
 		case strings.HasPrefix(r.URL.Path, "/library/sections/") && strings.HasSuffix(r.URL.Path, "/all"):
@@ -1444,7 +1461,7 @@ func TestPlexCopies(t *testing.T) {
 	a := &app{tmdb: newTMDB("k", ""), jobs: map[string]*applyJob{}, st: openStore(dir), data: dir, hub: newHub(hubSrv.URL, "x"), ctx: context.Background(),
 		pending: map[int64]bool{}, qcache: map[int64]qEntry{}, plex: newPlex(plexSrv.URL, "tok"), more: newExtra("", "")}
 	a.plex.bad = ""
-	a.tmdb.c = &http.Client{Transport: fakePictures{buf.Bytes()}}
+	a.tmdb.c = &http.Client{Transport: filePictures{}}
 	a.st.setLayout(layout{})
 	ctx := context.Background()
 	alien := title{ID: 1, Kind: "movie", Name: "Alien", TMDB: 348}
@@ -1520,17 +1537,59 @@ func TestPlexCopies(t *testing.T) {
 	// HolyArrs showing the HD copy's picture is accepted.
 	names["1"] = hubArtName([]byte("Plex's copy of " + items["20"].thumb))
 	check("HolyArrs shows the HD copy", 2, "10,20", "2")
-	// The HD copy is replaced by a 4K file: only then is it drawn again.
+	// The HD copy is replaced by a 4K file: it alone is drawn again.
 	items["20"].res = "4k"
-	check("a copy's file changed", 2, "10,20,10,20", "4")
+	check("a copy's file changed", 2, "10,20,20", "3")
 	if items["10"].pic != items["20"].pic {
 		t.Fatal("two 4K copies should now have the same picture")
 	}
 	// Badges off again: a new picture everywhere, the same on every copy.
 	a.st.setLayout(layout{})
-	check("badges off", 3, "10,20,10,20,10,20", "6")
+	check("badges off", 3, "10,20,20,10,20", "5")
 	if items["10"].pic != items["20"].pic {
 		t.Fatal("with no badges every copy should have the same picture")
+	}
+
+	// Plex only: one version gets a poster of its own. Only that copy in
+	// Plex changes; HolyArrs keeps the title's poster.
+	sent, locks = nil, nil
+	if err := a.drawVersion(ctx, alien, "20", "ownfourk.jpg"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(sent, ",") != "20" || hubSends != 3 || items["10"].pic == items["20"].pic {
+		t.Fatalf("a version's own poster: sent %v, %d to HolyArrs", sent, hubSends)
+	}
+	if c := a.st.chosen(1); c.PlexOwn["20"] != "ownfourk.jpg" || c.Poster != "picked.jpg" {
+		t.Fatalf("not written down: %+v", c)
+	}
+	check("own poster settled", 3, "20", "1")
+	vs := a.plexVersions(ctx, alien, a.st.chosen(1))
+	if fmt.Sprint(vs) != "[map[art:poster label:All versions] map[art:v10 label:Movies own:false] map[art:v20 label:Movies 4K own:true]]" {
+		t.Fatalf("the version choice: %v", vs)
+	}
+	// A new poster for the title goes to HolyArrs and the HD copy; the 4K
+	// copy keeps its own.
+	own := items["20"].pic
+	if _, err := a.draw(ctx, alien, "poster", "picked2.jpg", false, true); err != nil {
+		t.Fatal(err)
+	}
+	if hubSends != 4 || items["20"].pic != own || a.st.chosen(1).PlexOwn["20"] != "ownfourk.jpg" {
+		t.Fatalf("a new title poster: %d to HolyArrs, 4K copy changed %v", hubSends, items["20"].pic != own)
+	}
+	check("new title poster settled", 4, strings.Join(sent, ","), fmt.Sprint(len(locks)))
+	// "Same as the others": the 4K copy gets the title's poster back.
+	sent = nil
+	if err := a.drawVersion(ctx, alien, "20", ""); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(sent, ",") != "20" || items["10"].pic != items["20"].pic || a.st.chosen(1).PlexOwn != nil {
+		t.Fatalf("back to the title's poster: sent %v, same %v, own %v", sent, items["10"].pic == items["20"].pic, a.st.chosen(1).PlexOwn)
+	}
+	if err := a.drawVersion(ctx, alien, "99", "x.jpg"); err == nil {
+		t.Fatal("a version Plex hasn't got was given a poster")
+	}
+	if !artOK("v20") || artOK("v") || artOK("vx1") || artOK("v1234567890123") {
+		t.Fatal("artOK and versions")
 	}
 
 	// The error says which call it was and what Plex said, without tags.

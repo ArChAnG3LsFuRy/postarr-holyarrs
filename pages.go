@@ -32,6 +32,9 @@ import (
 //	                                    the plugin) and opens its picker
 //	pick~<title>~<poster|backdrop>.html     the pictures to choose from
 //	apply~<title>~<kind>~<file>.html        save one, then show the result
+//	                                        (kind v<Plex item>: the poster of one
+//	                                        version of the title, Plex only)
+//	same~<title>~<Plex item>.html           that version back to the title's poster
 //	wait~<job>~<n>.html                     a save that is still going
 //	textless~<0|1>~<title>.html             posters without words first, or not
 //	auto.html, auto~on|off|run.html         automatic mode
@@ -48,7 +51,7 @@ var (
 	pageJS string
 )
 
-var pagePath = regexp.MustCompile(`^(index|choose|pick|apply|wait|badges|layout|textless|auto|release|clist|cpick|capply|acoll|acsave|acrun|import|imprun)((?:~[A-Za-z0-9._-]+)*)\.html$`)
+var pagePath = regexp.MustCompile(`^(index|choose|pick|apply|same|wait|badges|layout|textless|auto|release|clist|cpick|capply|acoll|acsave|acrun|import|imprun)((?:~[A-Za-z0-9._-]+)*)\.html$`)
 
 // HolyArrs refuses an answer much over a megabyte, and a page carries its
 // pictures inside it, so a page shows a few at a time and keeps to a budget.
@@ -130,6 +133,17 @@ func (a *app) view(ctx context.Context, name string, args []string) map[string]a
 			return a.pickView(ctx, id, args[1], "", "That picture is no longer listed. Pick it again.", 0)
 		}
 		key, st := a.startJob(id, args[1], ref, false)
+		return a.waitView(ctx, key, st, 0)
+
+	case "same":
+		if len(args) != 2 || !plexItemID.MatchString(args[1]) {
+			return fail("list", errors.New("that page does not exist"))
+		}
+		id, _ := strconv.ParseInt(args[0], 10, 64)
+		if id <= 0 {
+			return fail("list", errors.New("that page does not exist"))
+		}
+		key, st := a.startJob(id, "v"+args[1], "", false)
 		return a.waitView(ctx, key, st, 0)
 
 	case "textless":
@@ -368,15 +382,67 @@ func (a *app) view(ctx context.Context, name string, args []string) map[string]a
 
 func artOK(s string) bool {
 	_, season := seasonOf(s)
-	return s == "poster" || s == "backdrop" || season
+	_, version := versionOf(s)
+	return s == "poster" || s == "backdrop" || season || version
+}
+
+var plexItemID = regexp.MustCompile(`^[0-9]{1,12}$`)
+
+// versionOf reads the Plex item out of "v12345", the poster of one version
+// of a title in Plex; ok is false for anything else.
+func versionOf(art string) (string, bool) {
+	if len(art) < 2 || art[0] != 'v' || !plexItemID.MatchString(art[1:]) {
+		return "", false
+	}
+	return art[1:], true
+}
+
+// plexVersions lists, for a title in Plex more than once, the choice of
+// version on its poster page: all of them, then each by its Plex library.
+// Nothing for a title in Plex once or not at all.
+func (a *app) plexVersions(ctx context.Context, t title, c choice) []map[string]any {
+	if !a.plex.on() {
+		return nil
+	}
+	pc, stop := context.WithTimeout(ctx, 4*time.Second)
+	keys, err := a.plex.findAll(pc, t)
+	stop()
+	if err != nil || len(keys) < 2 {
+		return nil
+	}
+	out := []map[string]any{{"art": "poster", "label": "All versions"}}
+	seen := map[string]int{}
+	for _, key := range keys {
+		label := a.plex.libraryOf(key)
+		if label == "" {
+			label = "Plex item " + key
+		}
+		if seen[label]++; seen[label] > 1 {
+			label += " (" + strconv.Itoa(seen[label]) + ")"
+		}
+		out = append(out, map[string]any{"art": "v" + key, "label": label, "own": c.PlexOwn[key] != ""})
+	}
+	return out
 }
 
 // pickView lists a title's pictures with small copies of them inside the page.
 func (a *app) pickView(ctx context.Context, id int64, art, saved, problem string, from int) map[string]any {
 	out := map[string]any{"view": "pick", "art": art, "saved": saved, "textless": a.st.textless(), "auto_on": a.st.auto()}
 	season, isSeason := seasonOf(art)
+	version, isVersion := versionOf(art)
 	c := a.st.chosen(id)
-	if isSeason {
+	if isVersion {
+		out["plex_version"] = version
+		if f := c.PlexOwn[version]; f != "" {
+			out["own"] = true
+			if saved == "" {
+				saved = picID(f)
+				out["current"] = saved
+			}
+		} else if saved == "" && c.Poster != "" {
+			out["current"] = picID(c.Poster) // the title's poster, which this version has
+		}
+	} else if isSeason {
 		out["season"] = season
 		if p := c.Seasons[strconv.Itoa(season)]; p.File != "" && p.File != "-" {
 			out["by_hand"] = p.Hand
@@ -406,6 +472,19 @@ func (a *app) pickView(ctx context.Context, id int64, art, saved, problem string
 		out["error"] = "This title has no TMDB match in HolyArrs, so there is nothing to choose from."
 		return out
 	}
+	// A title in Plex more than once can have a poster for each version there.
+	if art == "poster" || isVersion {
+		if vs := a.plexVersions(ctx, t, c); vs != nil {
+			out["plex_versions"] = vs
+		} else if isVersion {
+			out["error"] = "Plex no longer has this title more than once, so it has one poster for all versions."
+			return out
+		}
+		if isVersion && c.Poster == "" {
+			out["error"] = "Pick a poster for all versions first; then a version in Plex can have one of its own."
+			return out
+		}
+	}
 	// A show's seasons, as the media servers have them, each get a tab of their own.
 	if t.Kind != "movie" && a.seasonServers() {
 		// The servers get a few seconds; the page must not be held up by them.
@@ -428,12 +507,16 @@ func (a *app) pickView(ctx context.Context, id int64, art, saved, problem string
 		out["error"] = "Season posters go to your media server (Plex, Emby or Jellyfin), not to HolyArrs. Add its address and key in the plugin's settings first."
 		return out
 	}
-	cs, err := a.candidates(ctx, t, art)
+	kind := art
+	if isVersion {
+		kind = "poster"
+	}
+	cs, err := a.candidates(ctx, t, kind)
 	if err != nil {
 		out["error"] = err.Error()
 		return out
 	}
-	return a.fill(ctx, out, cs, saved, art, from)
+	return a.fill(ctx, out, cs, saved, kind, from)
 }
 
 // fill puts one page of pictures, with small copies of them, into a view.
@@ -577,6 +660,8 @@ func (a *app) startJob(titleID int64, art, file string, auto bool) (string, *app
 		if err == nil {
 			if n, ok := seasonOf(art); ok {
 				err = a.drawSeason(ctx, t, n, file, auto)
+			} else if v, ok := versionOf(art); ok {
+				err = a.drawVersion(ctx, t, v, file)
 			} else {
 				_, err = a.draw(ctx, t, art, file, auto, true)
 			}
@@ -708,7 +793,11 @@ func (a *app) after(ctx context.Context, st *applyJob, saved, problem string) ma
 	if st.Coll != "" {
 		return a.collView(ctx, st.Coll, st.Art, saved, problem, 0)
 	}
-	return a.pickView(ctx, st.TitleID, st.Art, saved, problem, 0)
+	v := a.pickView(ctx, st.TitleID, st.Art, saved, problem, 0)
+	if _, ok := versionOf(st.Art); ok && saved == "" && problem == "" {
+		v["reset"] = true // a version given back the title's poster
+	}
+	return v
 }
 
 var collKey = regexp.MustCompile(`^[0-9]{1,12}$`)

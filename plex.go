@@ -34,6 +34,7 @@ type plex struct {
 	back    map[string]int64    // a movie's ratingKey -> its TMDB id
 	marks   map[string]string   // a movie's or show's ratingKey -> the address of the poster Plex shows
 	secs    []string            // the movie and show libraries
+	libs    map[string]string   // an item's ratingKey -> the name of the library it is in
 	colls   []collection        // the collections, kept for a few minutes
 	collAt  time.Time
 	read    time.Time
@@ -182,8 +183,9 @@ func (m *plexItem) UnmarshalJSON(b []byte) error {
 type plexList struct {
 	MediaContainer struct {
 		Directory []struct {
-			Key  string `json:"key"`
-			Type string `json:"type"`
+			Key   string `json:"key"`
+			Type  string `json:"type"`
+			Title string `json:"title"`
 		} `json:"Directory"`
 		Metadata []plexItem `json:"Metadata"`
 	} `json:"MediaContainer"`
@@ -207,6 +209,7 @@ func (p *plex) load(ctx context.Context, force bool) error {
 	copies := map[string][]string{}
 	back := map[string]int64{}
 	marks := map[string]string{}
+	libs := map[string]string{}
 	var keys []string
 	for _, d := range secs.MediaContainer.Directory {
 		if d.Type != "movie" && d.Type != "show" {
@@ -220,6 +223,7 @@ func (p *plex) load(ctx context.Context, force bool) error {
 		}
 		for _, m := range all.MediaContainer.Metadata {
 			marks[m.RatingKey] = m.Thumb
+			libs[m.RatingKey] = d.Title
 			for _, g := range m.IDs {
 				if src, id, ok := strings.Cut(g, "://"); ok && (src == "tmdb" || src == "imdb") {
 					// A title can be in Plex more than once (an HD and a 4K
@@ -241,7 +245,7 @@ func (p *plex) load(ctx context.Context, force bool) error {
 	}
 	p.mu.Lock()
 	p.index, p.read, p.status = idx, time.Now(), ""
-	p.back, p.secs, p.marks, p.copies = back, keys, marks, copies
+	p.back, p.secs, p.marks, p.copies, p.libs = back, keys, marks, copies, libs
 	p.mu.Unlock()
 	return nil
 }
@@ -423,6 +427,13 @@ func (p *plex) lock(ctx context.Context, it plexItem, art string) error {
 	}
 	q := url.Values{"type": {typ}, "id": {it.RatingKey}, field: {"1"}}
 	return p.do(ctx, http.MethodPut, "/library/sections/"+url.PathEscape(it.Section)+"/all?"+q.Encode(), nil, "", nil)
+}
+
+// libraryOf is the name of the Plex library an item is in ("" when not known).
+func (p *plex) libraryOf(ratingKey string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.libs[ratingKey]
 }
 
 // mark is the address of the poster Plex showed for an item when its titles

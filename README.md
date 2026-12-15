@@ -10,6 +10,7 @@ This is the HolyArrs plugin version of [Postarr](https://github.com/ArChAnG3LsFu
 - **Badges.** Resolution, HDR, audio, IMDb, Rotten Tomatoes, Metacritic and other scores, content rating, edition, languages, awards, the IMDb Top 250 and more. You choose which badges show and where they go.
 - **Automatic mode.** Checks the library on a schedule and whenever HolyArrs changes a title. It picks a poster for titles you haven't picked yourself, redraws badges when a file or rating changes, and puts your poster back if HolyArrs replaces it. The Automatic page shows what it is doing as it goes.
 - **Media servers.** Posters and season posters can also go to Plex, and posters, backgrounds and season posters to Emby and Jellyfin.
+- **A poster for each version (Plex only).** When a movie or show is in more than one Plex library (an HD and a 4K one, say), every version gets the poster with badges for its own file, and you can give any one version a poster of its own: pick its library under **Plex version** on the poster page. HolyArrs, Emby and Jellyfin keep one poster for all versions.
 - **Collections.** Collection posters, and automatic collections from MDBList and Trakt lists, made in Plex.
 - **Import.** Bring in posters, badge settings and collections from a Postarr app backup.
 
