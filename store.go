@@ -174,12 +174,20 @@ type choice struct {
 	Pref string `json:"pref,omitempty"`
 	// PlexSig is Sig for the copy of the poster sent to Plex.
 	PlexSig string `json:"plex_sig,omitempty"`
+	// PlexMark is the address Plex shows that poster under. Plex gives a
+	// poster a new address when it changes, so a poster Plex swaps on its
+	// own is noticed. Empty when not known yet.
+	PlexMark string `json:"plex_mark,omitempty"`
 	// Adopt is set on a poster brought over from the Postarr app. Plex has it
 	// already, so Plex's copy is left as it is until something about it changes.
 	Adopt bool `json:"adopt,omitempty"`
 	// Sent is Sig for the copy of the poster sent to each other media server
 	// (Emby, Jellyfin), by the server's id.
 	Sent map[string]string `json:"sent,omitempty"`
+	// BackSent is the background each other media server (Emby, Jellyfin)
+	// was given, by the server's id, so one set up after the background was
+	// picked still gets it.
+	BackSent map[string]string `json:"back_sent,omitempty"`
 	// Hub is the name HolyArrs filed the poster sent from here under, so a
 	// poster HolyArrs swaps on its own (when it refreshes a title) is noticed.
 	// Empty when not known yet; "-" when HolyArrs doesn't say.
@@ -309,6 +317,34 @@ func (st *store) setSent(titleID int64, server, sig string) {
 		}
 	}
 	c.Sent = sent
+	st.s.Choices[k] = c
+	st.write()
+}
+
+// setBackSent notes which background a media server other than Plex now has.
+func (st *store) setBackSent(titleID int64, server, file string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	k := strconv.FormatInt(titleID, 10)
+	c := st.s.Choices[k]
+	sent := map[string]string{server: file}
+	for s, v := range c.BackSent {
+		if s != server {
+			sent[s] = v
+		}
+	}
+	c.BackSent = sent
+	st.s.Choices[k] = c
+	st.write()
+}
+
+// setPlexMark notes the address Plex shows a title's poster under.
+func (st *store) setPlexMark(titleID int64, mark string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	k := strconv.FormatInt(titleID, 10)
+	c := st.s.Choices[k]
+	c.PlexMark = mark
 	st.s.Choices[k] = c
 	st.write()
 }

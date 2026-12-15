@@ -295,6 +295,11 @@ func TestPlex(t *testing.T) {
 			return
 		}
 		switch {
+		case r.Method == "POST":
+			b, _ := io.ReadAll(r.Body)
+			got = append(got, r.URL.Path+" "+r.Header.Get("Content-Type")+" "+strconv.Itoa(len(b)))
+		case r.Method == "PUT":
+			got = append(got, "PUT "+r.URL.Path+"?"+r.URL.RawQuery)
 		case r.URL.Path == "/library/sections":
 			_, _ = w.Write([]byte(`{"MediaContainer":{"Directory":[{"key":"1","type":"movie"},{"key":"2","type":"show"},{"key":"3","type":"artist"}]}}`))
 		case r.URL.Path == "/library/sections/1/all":
@@ -303,9 +308,21 @@ func TestPlex(t *testing.T) {
 			_, _ = w.Write([]byte(`{"MediaContainer":{"Metadata":[{"ratingKey":"20","type":"show","Guid":[{"id":"tmdb://603"}]}]}}`))
 		case r.URL.Path == "/library/metadata/20/children":
 			_, _ = w.Write([]byte(`{"MediaContainer":{"Metadata":[{"ratingKey":"21","type":"season","index":1},{"ratingKey":"22","type":"season","index":0}]}}`))
-		case r.Method == "POST":
-			b, _ := io.ReadAll(r.Body)
-			got = append(got, r.URL.Path+" "+r.Header.Get("Content-Type")+" "+strconv.Itoa(len(b)))
+		// An item's details: Plex writes the library's number bare for one and in quotes for the other.
+		case r.Method == "GET" && r.URL.Path == "/library/metadata/10":
+			_, _ = w.Write([]byte(`{"MediaContainer":{"Metadata":[{"ratingKey":"10","type":"movie","librarySectionID":1,"thumb":"/library/metadata/10/thumb/111","art":"/library/metadata/10/art/112"}]}}`))
+		case r.Method == "GET" && r.URL.Path == "/library/metadata/21":
+			_, _ = w.Write([]byte(`{"MediaContainer":{"Metadata":[{"ratingKey":"21","type":"season","librarySectionID":"2","thumb":"/library/metadata/21/thumb/211","art":"/library/metadata/21/art/212"}]}}`))
+		case r.URL.Path == "/library/metadata/10/posters":
+			_, _ = w.Write([]byte(`{"MediaContainer":{"Metadata":[{"ratingKey":"metadata://posters/a","selected":false},{"ratingKey":"upload://posters/b","selected":true}]}}`))
+		case r.URL.Path == "/library/metadata/21/posters":
+			_, _ = w.Write([]byte(`{"MediaContainer":{"Metadata":[{"ratingKey":"https://image.tmdb.org/t/p/original/x.jpg","selected":"1"},{"ratingKey":"upload://posters/c","selected":"0"}]}}`))
+		case r.URL.Path == "/photo/:/transcode":
+			if r.URL.Query().Get("width") != "1000" || r.URL.Query().Get("height") != "1500" || r.URL.Query().Get("format") != "jpeg" {
+				w.WriteHeader(400)
+				return
+			}
+			_, _ = w.Write([]byte("resized " + r.URL.Query().Get("url")))
 		default:
 			w.WriteHeader(404)
 		}
@@ -335,14 +352,35 @@ func TestPlex(t *testing.T) {
 	if err != nil || ss[1] != "21" || ss[0] != "22" {
 		t.Fatalf("seasons: %v %v", ss, err)
 	}
-	if err := p.upload(ctx, "10", "poster", []byte("\xff\xd8jpeg")); err != nil {
-		t.Fatal(err)
+	// Each picture sent is locked straight after, on its own library, and its address kept.
+	if mark, err := p.upload(ctx, "10", "poster", []byte("\xff\xd8jpeg")); err != nil || mark != "/library/metadata/10/thumb/111" {
+		t.Fatalf("poster: %q %v", mark, err)
 	}
-	if err := p.upload(ctx, "21", "backdrop", []byte("\x89PNGdata")); err != nil {
-		t.Fatal(err)
+	if mark, err := p.upload(ctx, "21", "backdrop", []byte("\x89PNGdata")); err != nil || mark != "/library/metadata/21/art/212" {
+		t.Fatalf("background: %q %v", mark, err)
 	}
-	if len(got) != 2 || got[0] != "/library/metadata/10/posters image/jpeg 6" || got[1] != "/library/metadata/21/arts image/png 8" {
-		t.Fatalf("uploads: %v", got)
+	want := []string{
+		"/library/metadata/10/posters image/jpeg 6",
+		"PUT /library/sections/1/all?id=10&thumb.locked=1&type=1",
+		"/library/metadata/21/arts image/png 8",
+		"PUT /library/sections/2/all?art.locked=1&id=21&type=3",
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("uploads:\n got %v\nwant %v", got, want)
+	}
+	// Which poster Plex uses: an uploaded one, or one it found itself.
+	if up, mark, err := p.usesUpload(ctx, "10"); err != nil || !up || mark != "/library/metadata/10/thumb/111" {
+		t.Fatalf("an uploaded poster in use: %v %q %v", up, mark, err)
+	}
+	if up, _, err := p.usesUpload(ctx, "21"); err != nil || up {
+		t.Fatalf("Plex's own poster in use read as an upload: %v %v", up, err)
+	}
+	// The copy HolyArrs takes of Plex's poster is named as HolyArrs names it.
+	if name, err := p.copyName(ctx, "10"); err != nil || name != hubArtName([]byte("resized /library/metadata/10/thumb/111")) {
+		t.Fatalf("copy name: %q %v", name, err)
+	}
+	if p.mark("10") != "" {
+		t.Fatal("an address was known before Plex's list said it")
 	}
 	if n, problem := p.state(); n != 2 || problem != "" {
 		t.Fatalf("state: %d %q", n, problem)
@@ -870,6 +908,26 @@ func TestPostersGoToEveryServer(t *testing.T) {
 	if len(toPlex) != 1 || toPlex[0] != "/library/metadata/10/arts" || len(toJelly) != 2 || !strings.HasPrefix(toJelly[1], "/Items/m1/Images/Backdrop/0 ") || len(toEmby) != 3 {
 		t.Fatalf("a background: plex %v jellyfin %v emby %v", toPlex, toJelly, toEmby)
 	}
+	if c := a.st.chosen(1); c.BackSent["jellyfin"] != "backdrop12.jpg" || c.BackSent["emby"] != "backdrop12.jpg" {
+		t.Fatalf("where the background went was not written down: %+v", c.BackSent)
+	}
+	if sent, _ := a.syncOne(ctx, movie, false); sent || len(toJelly) != 2 || len(toEmby) != 3 {
+		t.Fatalf("the background went again: jellyfin %v emby %v", toJelly, toEmby)
+	}
+	// A server that hasn't got the background (set up after it was picked)
+	// gets it at the next check; HolyArrs, Plex and the others are left be.
+	a.st.change(func(s *saved) {
+		c := s.Choices["1"]
+		c.BackSent = map[string]string{"jellyfin": "backdrop12.jpg"}
+		s.Choices["1"] = c
+	})
+	// (HolyArrs has had two: the poster, then the background.)
+	if sent, err := a.syncOne(ctx, movie, false); err != nil || !sent || toHub != 2 || len(toPlex) != 1 || len(toJelly) != 2 || len(toEmby) != 4 || !strings.HasPrefix(toEmby[3], "/Items/m1/Images/Backdrop/0 ") {
+		t.Fatalf("catching a background up: %v %v hub %d plex %v jellyfin %v emby %v", sent, err, toHub, toPlex, toJelly, toEmby)
+	}
+	if sent, _ := a.syncOne(ctx, movie, false); sent {
+		t.Fatal("the background went a second time")
+	}
 
 	// The show is in Jellyfin and Emby but not in Plex: its seasons are still found.
 	show := title{ID: 2, Kind: "show", Name: "The Matrix (series)", TMDB: 603}
@@ -1012,6 +1070,133 @@ func TestTitleAction(t *testing.T) {
 	if err != nil || !strings.Contains(string(b), `"view":"choose"`) || !strings.Contains(string(b), "function choose()") {
 		t.Fatalf("choose.html: %v", err)
 	}
+}
+
+// Plex and HolyArrs kept in step: posters sent to Plex are locked; a poster
+// Plex swaps on its own goes back to Plex; HolyArrs showing Plex's copy of
+// the poster ("Keep pictures the same") is left alone; and HolyArrs' own
+// refresh still gets the poster sent again.
+func TestPlexAndHolyArrsAgree(t *testing.T) {
+	var hubSends int
+	names := map[string]string{} // title id -> the poster name HolyArrs shows
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/artwork"):
+			var b struct {
+				ID    int64  `json:"title_id"`
+				Kind  string `json:"kind"`
+				Image string `json:"image"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			pic, _ := base64.StdEncoding.DecodeString(b.Image)
+			if b.Kind == "poster" {
+				names[strconv.FormatInt(b.ID, 10)] = hubArtName(pic)
+				hubSends++
+			}
+			_, _ = io.WriteString(w, `{}`)
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/api/v1/titles/") && !strings.Contains(r.URL.Path[15:], "/"):
+			id := r.URL.Path[15:]
+			fmt.Fprintf(w, `{"id":%s,"kind":"movie","artwork":["poster:%s.jpg"],"files":[{"resolution":1080}]}`, id, names[id])
+		default:
+			_, _ = io.WriteString(w, `{}`)
+		}
+	}))
+	defer hubSrv.Close()
+	// Plex: item 10 in library 1. thumb is the address of the poster it shows,
+	// own whether that poster was uploaded.
+	thumb, own, n := "/library/metadata/10/thumb/0", false, 0
+	var plexSends int
+	var locks []string
+	plexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/library/sections":
+			_, _ = io.WriteString(w, `{"MediaContainer":{"Directory":[{"key":"1","type":"movie"}]}}`)
+		case r.URL.Path == "/library/sections/1/all" && r.Method == "GET":
+			fmt.Fprintf(w, `{"MediaContainer":{"Metadata":[{"ratingKey":"10","type":"movie","thumb":%q,"Guid":[{"id":"tmdb://348"}]}]}}`, thumb)
+		case r.URL.Path == "/library/sections/1/all" && r.Method == "PUT":
+			locks = append(locks, r.URL.RawQuery)
+		case r.URL.Path == "/library/metadata/10/posters" && r.Method == "POST":
+			plexSends++
+			n++
+			thumb, own = "/library/metadata/10/thumb/"+strconv.Itoa(n), true
+		case r.URL.Path == "/library/metadata/10/posters":
+			fmt.Fprintf(w, `{"MediaContainer":{"Metadata":[{"ratingKey":"upload://posters/x","selected":%v},{"ratingKey":"metadata://posters/y","selected":%v}]}}`, own, !own)
+		case r.URL.Path == "/library/metadata/10":
+			fmt.Fprintf(w, `{"MediaContainer":{"Metadata":[{"ratingKey":"10","type":"movie","librarySectionID":1,"thumb":%q}]}}`, thumb)
+		case r.URL.Path == "/photo/:/transcode":
+			_, _ = io.WriteString(w, "Plex's resized copy of "+r.URL.Query().Get("url"))
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer plexSrv.Close()
+	plexCopy := func() string { return hubArtName([]byte("Plex's resized copy of " + thumb)) }
+
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 600, 900)), nil); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	a := &app{tmdb: newTMDB("k", ""), jobs: map[string]*applyJob{}, st: openStore(dir), data: dir, hub: newHub(hubSrv.URL, "x"), ctx: context.Background(),
+		pending: map[int64]bool{}, qcache: map[int64]qEntry{}, plex: newPlex(plexSrv.URL, "tok"), more: newExtra("", "")}
+	a.plex.bad = ""
+	a.tmdb.c = &http.Client{Transport: fakePictures{buf.Bytes()}}
+	a.st.setLayout(layout{})
+	ctx := context.Background()
+	alien := title{ID: 1, Kind: "movie", Name: "Alien", TMDB: 348}
+	check := func(step string, wantHub, wantPlex, wantLocks int) {
+		t.Helper()
+		a.qcache = map[int64]qEntry{}
+		_ = a.plex.load(ctx, true) // a real check comes after Plex's list was read again
+		if _, err := a.syncOne(ctx, alien, false); err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		if hubSends != wantHub || plexSends != wantPlex || len(locks) != wantLocks {
+			t.Fatalf("%s: %d sent to HolyArrs (want %d), %d to Plex (want %d), %d locks (want %d)", step, hubSends, wantHub, plexSends, wantPlex, len(locks), wantLocks)
+		}
+	}
+
+	a.st.change(func(s *saved) { s.Choices["1"] = choice{Poster: "picked.jpg"} })
+	check("first send", 1, 1, 1)
+	if locks[0] != "id=10&thumb.locked=1&type=1" {
+		t.Fatalf("the lock: %q", locks[0])
+	}
+	if c := a.st.chosen(1); c.PlexMark != thumb || c.Hub != names["1"] {
+		t.Fatalf("not written down: %+v", c)
+	}
+	check("nothing changed", 1, 1, 1)
+
+	// "Keep pictures the same" on: HolyArrs shows Plex's copy of the same poster.
+	names["1"] = plexCopy()
+	check("HolyArrs shows Plex's copy", 1, 1, 1)
+	if a.st.chosen(1).Hub != plexCopy() {
+		t.Fatal("the copy's name was not learnt")
+	}
+	check("the copy is known now", 1, 1, 1)
+
+	// HolyArrs' own refresh puts TMDB's poster back: only HolyArrs gets it again.
+	names["1"] = "0123456789abcdef0123456789abcdef"
+	check("HolyArrs refreshed it", 2, 1, 1)
+
+	// Plex's own refresh swaps the poster: Plex gets it again, locked.
+	thumb, own = "/library/metadata/10/thumb/99", false
+	check("Plex swapped it", 2, 2, 2)
+	if a.st.chosen(1).PlexMark != thumb || !own {
+		t.Fatalf("Plex's new address was not kept: %+v", a.st.chosen(1))
+	}
+	check("settled", 2, 2, 2)
+
+	// Plex gives the same uploaded poster a new address: nothing is sent.
+	thumb = "/library/metadata/10/thumb/100"
+	check("a new address for the same poster", 2, 2, 2)
+	if a.st.chosen(1).PlexMark != thumb {
+		t.Fatal("the new address was not kept")
+	}
+
+	// A poster sent before pictures were locked: locked once, not sent again.
+	a.st.change(func(s *saved) { c := s.Choices["1"]; c.PlexMark = ""; s.Choices["1"] = c })
+	check("an older poster gets locked", 2, 2, 3)
+	check("and only once", 2, 2, 3)
 }
 
 // HolyArrs puts its own poster back when it refreshes a title. The name it

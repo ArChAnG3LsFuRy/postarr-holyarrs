@@ -811,7 +811,7 @@ func (a *app) startCollJob(coll, art, file string) (string, *applyJob) {
 			pic, err = addBadges(pic, quality{}, layout{}, false)
 		}
 		if err == nil {
-			err = a.plex.upload(ctx, coll, art, pic)
+			_, err = a.plex.upload(ctx, coll, art, pic)
 		}
 		if err == nil {
 			c := a.st.coll(coll)

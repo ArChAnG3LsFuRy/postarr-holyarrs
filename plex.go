@@ -30,6 +30,7 @@ type plex struct {
 	mu      sync.Mutex
 	index   map[string]string // "movie:tmdb:123" or "show:imdb:tt1" -> ratingKey
 	back    map[string]int64  // a movie's ratingKey -> its TMDB id
+	marks   map[string]string // a movie's or show's ratingKey -> the address of the poster Plex shows
 	secs    []string          // the movie and show libraries
 	colls   []collection      // the collections, kept for a few minutes
 	collAt  time.Time
@@ -87,6 +88,10 @@ func (p *plex) do(ctx context.Context, method, path string, body []byte, ctype s
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
 		return fmt.Errorf("Plex answered %d", resp.StatusCode)
 	}
+	if b, ok := out.(*[]byte); ok {
+		*b = raw // a picture, as Plex sent it
+		return nil
+	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
 			// What went wrong, without any of the answer's own text.
@@ -108,6 +113,12 @@ type plexItem struct {
 	Count     int // how many things a collection holds
 	Index     *int
 	IDs       []string // "tmdb://603", "imdb://tt0133093"
+	Thumb     string   // the address of the poster Plex shows; it changes when the poster does
+	Art       string   // the same for the background
+	Section   string   // the library it is in
+	// Selected is set on the one picture in a poster or background list that
+	// is in use.
+	Selected bool
 }
 
 // UnmarshalJSON reads an item by its exact key names. Plex sends both "guid"
@@ -120,6 +131,14 @@ func (m *plexItem) UnmarshalJSON(b []byte) error {
 	_ = json.Unmarshal(f["ratingKey"], &m.RatingKey)
 	_ = json.Unmarshal(f["type"], &m.Type)
 	_ = json.Unmarshal(f["title"], &m.Title)
+	_ = json.Unmarshal(f["thumb"], &m.Thumb)
+	_ = json.Unmarshal(f["art"], &m.Art)
+	// These two come as numbers or as text, and "selected" also as 1 or "1".
+	m.Section = plainText(f["librarySectionID"])
+	switch plainText(f["selected"]) {
+	case "true", "1":
+		m.Selected = true
+	}
 	// Plex writes this number sometimes bare and sometimes in quotes.
 	if json.Unmarshal(f["childCount"], &m.Count) != nil {
 		var s string
@@ -181,6 +200,7 @@ func (p *plex) load(ctx context.Context, force bool) error {
 	}
 	idx := map[string]string{}
 	back := map[string]int64{}
+	marks := map[string]string{}
 	var keys []string
 	for _, d := range secs.MediaContainer.Directory {
 		if d.Type != "movie" && d.Type != "show" {
@@ -193,6 +213,7 @@ func (p *plex) load(ctx context.Context, force bool) error {
 			return err
 		}
 		for _, m := range all.MediaContainer.Metadata {
+			marks[m.RatingKey] = m.Thumb
 			for _, g := range m.IDs {
 				if src, id, ok := strings.Cut(g, "://"); ok && (src == "tmdb" || src == "imdb") {
 					idx[d.Type+":"+src+":"+id] = m.RatingKey
@@ -205,7 +226,7 @@ func (p *plex) load(ctx context.Context, force bool) error {
 	}
 	p.mu.Lock()
 	p.index, p.read, p.status = idx, time.Now(), ""
-	p.back, p.secs = back, keys
+	p.back, p.secs, p.marks = back, keys, marks
 	p.mu.Unlock()
 	return nil
 }
@@ -295,8 +316,10 @@ func (p *plex) seasons(ctx context.Context, showKey string) (map[int]string, err
 }
 
 // upload gives a Plex item a new poster or background. Plex makes an
-// uploaded picture the one in use.
-func (p *plex) upload(ctx context.Context, ratingKey, art string, pic []byte) error {
+// uploaded picture the one in use; it is then locked, as when picked by hand
+// in Plex, so Plex's own refresh of the item does not swap it back. It gives
+// the address Plex now shows the picture under ("" when that couldn't be read).
+func (p *plex) upload(ctx context.Context, ratingKey, art string, pic []byte) (string, error) {
 	what := "posters"
 	if art == "backdrop" {
 		what = "arts"
@@ -308,8 +331,119 @@ func (p *plex) upload(ctx context.Context, ratingKey, art string, pic []byte) er
 	err := p.do(ctx, http.MethodPost, "/library/metadata/"+url.PathEscape(ratingKey)+"/"+what, pic, ctype, nil)
 	if err != nil {
 		p.note(err)
+		return "", err
 	}
-	return err
+	// The picture is in; a lock that fails is said and tried again next time.
+	it, err := p.meta(ctx, ratingKey)
+	if err == nil {
+		err = p.lock(ctx, it, art)
+	}
+	if err != nil {
+		log.Printf("Plex item %s: the new %s could not be locked: %v", ratingKey, art, err)
+		return "", nil
+	}
+	if art == "backdrop" {
+		return it.Art, nil
+	}
+	return it.Thumb, nil
+}
+
+// meta reads one item's details: its kind, library and picture addresses.
+func (p *plex) meta(ctx context.Context, ratingKey string) (plexItem, error) {
+	var l plexList
+	if err := p.do(ctx, http.MethodGet, "/library/metadata/"+url.PathEscape(ratingKey), nil, "", &l); err != nil {
+		return plexItem{}, err
+	}
+	if len(l.MediaContainer.Metadata) == 0 {
+		return plexItem{}, errors.New("Plex no longer has that item")
+	}
+	it := l.MediaContainer.Metadata[0]
+	if it.RatingKey == "" {
+		it.RatingKey = ratingKey
+	}
+	return it, nil
+}
+
+// plexTypes are Plex's numbers for the kinds of item a picture is locked on.
+var plexTypes = map[string]string{"movie": "1", "show": "2", "season": "3", "collection": "18"}
+
+// lock keeps an item's poster (or background) as it is when Plex refreshes the item.
+func (p *plex) lock(ctx context.Context, it plexItem, art string) error {
+	typ := plexTypes[it.Type]
+	if typ == "" || it.Section == "" {
+		return fmt.Errorf("Plex did not say which library its %q is in", it.Type)
+	}
+	field := "thumb.locked"
+	if art == "backdrop" {
+		field = "art.locked"
+	}
+	q := url.Values{"type": {typ}, "id": {it.RatingKey}, field: {"1"}}
+	return p.do(ctx, http.MethodPut, "/library/sections/"+url.PathEscape(it.Section)+"/all?"+q.Encode(), nil, "", nil)
+}
+
+// mark is the address of the poster Plex showed for an item when its titles
+// were last read ("" when not known).
+func (p *plex) mark(ratingKey string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.marks[ratingKey]
+}
+
+// usesUpload says whether the poster Plex uses for an item is one that was
+// uploaded (by this plugin or by hand), rather than one Plex found itself,
+// and gives the address Plex shows it under.
+func (p *plex) usesUpload(ctx context.Context, ratingKey string) (bool, string, error) {
+	var l plexList
+	if err := p.do(ctx, http.MethodGet, "/library/metadata/"+url.PathEscape(ratingKey)+"/posters", nil, "", &l); err != nil {
+		return false, "", err
+	}
+	up := false
+	for _, m := range l.MediaContainer.Metadata {
+		if m.Selected {
+			up = strings.HasPrefix(m.RatingKey, "upload://")
+		}
+	}
+	it, err := p.meta(ctx, ratingKey)
+	if err != nil {
+		return false, "", err
+	}
+	return up, it.Thumb, nil
+}
+
+// copyName is the name HolyArrs files Plex's poster for an item under when
+// it shows Plex's pictures ("Keep pictures the same"): HolyArrs asks Plex's
+// resizer for the poster at these exact sizes and names the answer by its
+// content, the same way it names a picture sent from here.
+func (p *plex) copyName(ctx context.Context, ratingKey string) (string, error) {
+	it, err := p.meta(ctx, ratingKey)
+	if err != nil {
+		return "", err
+	}
+	if it.Thumb == "" {
+		return "", errors.New("Plex shows no poster for it")
+	}
+	var pic []byte
+	if err := p.do(ctx, http.MethodGet, "/photo/:/transcode?width=1000&height=1500&format=jpeg&url="+url.QueryEscape(it.Thumb), nil, "", &pic); err != nil {
+		return "", err
+	}
+	return hubArtName(pic), nil
+}
+
+// plainText reads a JSON value that may be a string, a number or a yes/no as text.
+func plainText(raw json.RawMessage) string {
+	var v any
+	if len(raw) == 0 || json.Unmarshal(raw, &v) != nil {
+		return ""
+	}
+	switch x := v.(type) {
+	case string:
+		return x
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case bool:
+		return strconv.FormatBool(x)
+	}
+	return ""
 }
 
 // collection is one collection in Plex.

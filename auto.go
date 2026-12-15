@@ -76,6 +76,12 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 	// title's details. The name it shows the poster under says whether it is
 	// still the one sent from here; if not, HolyArrs gets this one again.
 	// Plex and the other servers keep theirs: HolyArrs' refresh doesn't reach them.
+	// Plex can swap a poster too, when it refreshes an item whose poster isn't
+	// locked; it is sent again then.
+	plexSwapped := false
+	if art == "poster" && plexKey != "" && !force && !adopt && c.Poster == file && c.PlexSig == sig {
+		plexSwapped = a.plexSwapped(ctx, t, plexKey, c)
+	}
 	swapped := false
 	if hubRead && len(hubArt) == 0 {
 		a.hubUnmatched(t)
@@ -88,12 +94,21 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		default: // details that name no picture at all say nothing either way
 			swapped = len(hubArt) > 0 && !slices.Contains(hubArt, c.Hub)
 		}
+		// With "Keep pictures the same" on, HolyArrs shows Plex's copy of the
+		// poster sent there from here: the same picture, filed under another
+		// name. That is kept, and its name learnt, rather than sent over.
+		if swapped && plexKey != "" && !plexSwapped && !adopt && c.PlexSig == sig {
+			if name, err := a.plex.copyName(ctx, plexKey); err == nil && slices.Contains(hubArt, name) {
+				a.st.setHub(t.ID, name)
+				swapped = false
+			}
+		}
 		if swapped && c.Hub != "" {
 			log.Printf("%s: HolyArrs had put another poster on it; sending this one again", t.Name)
 		}
 	}
 	toHub := force || art != "poster" || c.Poster != file || c.Sig != sig || swapped
-	toPlex := plexKey != "" && !adopt && (force || art != "poster" || c.Poster != file || c.PlexSig != sig)
+	toPlex := plexKey != "" && !adopt && (force || art != "poster" || c.Poster != file || c.PlexSig != sig || plexSwapped)
 	// The other media servers that have the title and not yet this picture.
 	var others []dest
 	for _, s := range a.serversOn() {
@@ -139,16 +154,20 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		if toHub {
 			where = append(where, "HolyArrs")
 		}
+		plexMark, sentPlex := "", false
 		if toPlex {
-			if err := a.plex.upload(ctx, plexKey, art, pic); err != nil {
+			if plexMark, err = a.plex.upload(ctx, plexKey, art, pic); err != nil {
 				log.Printf("%s: the %s could not be sent to Plex: %v", t.Name, art, err)
 				plexSig = ""
 			} else {
-				plexSig = sig
+				plexSig, sentPlex = sig, true
 				where = append(where, "Plex")
 			}
 		}
 		a.st.choose(t.ID, art, file, auto, sig, plexSig)
+		if sentPlex && art == "poster" {
+			a.st.setPlexMark(t.ID, plexMark)
+		}
 		if toHub && art == "poster" {
 			a.st.setHub(t.ID, a.confirmHub(ctx, t, hubName))
 		}
@@ -161,6 +180,8 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 			}
 			if art == "poster" {
 				a.st.setSent(t.ID, d.s.id(), sig)
+			} else {
+				a.st.setBackSent(t.ID, d.s.id(), file)
 			}
 			where = append(where, d.s.label())
 		}
@@ -198,6 +219,40 @@ func (a *app) confirmHub(ctx context.Context, t title, name string) string {
 	}
 	a.hubUnmatched(t)
 	return "-"
+}
+
+// plexSwapped says whether Plex has put another poster on an item that was
+// given this title's poster from here. Plex gives a poster a new address when
+// it changes, so the address in Plex's list is compared first; only when that
+// differs from the one kept, or none is kept yet, is Plex asked whether the
+// poster it uses is an uploaded one. A poster still in place is locked the
+// first time, for one sent before pictures were locked.
+func (a *app) plexSwapped(ctx context.Context, t title, key string, c choice) bool {
+	if c.PlexMark != "" {
+		if cur := a.plex.mark(key); cur == "" || cur == c.PlexMark {
+			return false
+		}
+	}
+	up, mark, err := a.plex.usesUpload(ctx, key)
+	if err != nil {
+		return false // can't tell now; the next check asks again
+	}
+	if !up {
+		log.Printf("%s: Plex had put another poster on it; sending this one again", t.Name)
+		return true
+	}
+	if c.PlexMark == "" {
+		it, err := a.plex.meta(ctx, key)
+		if err == nil {
+			err = a.plex.lock(ctx, it, "poster")
+		}
+		if err != nil {
+			log.Printf("%s: its poster in Plex could not be locked: %v", t.Name, err)
+			return false // the next check tries again
+		}
+	}
+	a.st.setPlexMark(t.ID, mark)
+	return false
 }
 
 // hubUnmatched says, once, that HolyArrs' details don't show a poster's name.
@@ -361,7 +416,7 @@ func (a *app) sendSeason(ctx context.Context, t title, n int, items map[string]s
 	}
 	sent := false
 	if toPlex {
-		if err := a.plex.upload(ctx, plexKey, "poster", pic); err != nil {
+		if _, err := a.plex.upload(ctx, plexKey, "poster", pic); err != nil {
 			return false, fmt.Errorf("season %d: %w", n, err)
 		}
 		p.Sig, p.Adopt = sig, false
@@ -511,7 +566,63 @@ func (a *app) syncOne(ctx context.Context, t title, auto bool) (bool, error) {
 		n, serr := a.syncSeasons(ctx, t, auto)
 		changed, err = changed || n > 0, serr
 	}
+	if err == nil {
+		sent, berr := a.syncBackdrop(ctx, t)
+		changed, err = changed || sent, berr
+	}
 	return changed, err
+}
+
+// syncBackdrop gives the background picked for a title to each media server
+// other than Plex (Emby, Jellyfin) that has the title but not that
+// background, such as one set up after the background was picked. HolyArrs
+// and Plex got it when it was picked.
+func (a *app) syncBackdrop(ctx context.Context, t title) (bool, error) {
+	c := a.st.chosen(t.ID)
+	if c.Backdrop == "" {
+		return false, nil
+	}
+	var others []dest
+	for _, s := range a.serversOn() {
+		if c.BackSent[s.id()] == c.Backdrop {
+			continue
+		}
+		if item, _ := s.find(ctx, t); item != "" {
+			others = append(others, dest{s, item})
+		}
+	}
+	if len(others) == 0 {
+		return false, nil
+	}
+	// Made the same way as when the background was picked (see draw).
+	var pic []byte
+	var err error
+	for _, size := range []string{"original", "w1280"} {
+		pic, err = a.grab(ctx, size, c.Backdrop, 20<<20)
+		if err == nil {
+			pic, err = addBadges(pic, quality{}, a.st.layout(), false)
+		}
+		if err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return false, fmt.Errorf("its background: %w", err)
+	}
+	var where []string
+	for _, d := range others {
+		if err := d.s.upload(ctx, d.item, "backdrop", pic); err != nil {
+			log.Printf("%s: the background could not be sent to %s: %v", t.Name, d.s.label(), err)
+			continue
+		}
+		a.st.setBackSent(t.ID, d.s.id(), c.Backdrop)
+		where = append(where, d.s.label())
+	}
+	if len(where) == 0 {
+		return false, nil
+	}
+	log.Printf("%s: background sent to %s", t.Name, strings.Join(where, " and "))
+	return true, nil
 }
 
 // runState is how the current or last run went, for the page.
