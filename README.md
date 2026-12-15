@@ -14,6 +14,65 @@ This is the HolyArrs plugin version of [Postarr](https://github.com/ArChAnG3LsFu
 - **Collections.** Collection posters, and automatic collections from MDBList and Trakt lists, made in Plex.
 - **Import.** Bring in posters, badge settings and collections from a Postarr app backup.
 
+## Install and set up
+
+### 1. Install
+
+On the **Plugins** page in HolyArrs, find **Postarr**, install it and approve what it asks for. (Postarr shows there once it is listed in the HolyArrs plugin catalog.)
+
+### 2. Add your TMDB key
+
+Postarr needs one key, from TMDB. It is free.
+
+1. Make an account at [themoviedb.org](https://www.themoviedb.org/signup), then open [Settings, API](https://www.themoviedb.org/settings/api) and ask for a key.
+2. On the Plugins page, open Postarr and paste it into **TMDB API key**. The short "API Key" and the long "API Read Access Token" both work.
+
+Set **Poster language** to a two-letter code, like `en`, to list posters in that language first.
+
+### 3. Add other keys (optional)
+
+Each one adds more. Leave out any you don't want.
+
+| Setting | What it adds | Where to get it |
+|---|---|---|
+| **FanArt.tv API key** | More posters, backgrounds and season posters | [fanart.tv/get-an-api-key](https://fanart.tv/get-an-api-key/) |
+| **TheTVDB API key** | More show and season posters | [thetvdb.com/api-information](https://thetvdb.com/api-information) |
+| **OMDb API key** | The Oscar and Emmy badges | [omdbapi.com/apikey.aspx](https://www.omdbapi.com/apikey.aspx) (the free one is enough; the key comes by email) |
+| **MDBList API key** | The IMDb Top 250 badge, collections and MDBList lists | [mdblist.com/preferences](https://mdblist.com/preferences/), in the API section |
+| **Trakt Client ID** | Automatic collections from public Trakt lists | [trakt.tv/oauth/applications](https://trakt.tv/oauth/applications): choose **New Application**, give it any name, put `urn:ietf:wg:oauth:2.0:oob` as the redirect address, and copy the **Client ID** (not the secret) |
+
+### 4. Add Plex, Emby or Jellyfin (optional)
+
+Fill in the address and key for each server you use:
+
+| Server | Address setting | Key setting | Where to find the key |
+|---|---|---|---|
+| Plex | **Plex address** | **Plex token** | [Plex's guide to finding your token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/) |
+| Emby | **Emby address** | **Emby API key** | In Emby: **Settings**, **Advanced**, **API Keys**, then **New API Key** |
+| Jellyfin | **Jellyfin address** | **Jellyfin API key** | In Jellyfin: **Dashboard**, **API Keys**, then **+** |
+
+Two things to get right for each server:
+
+- **Write the address as a name, not as numbers.** HolyArrs refuses addresses like `http://192.168.1.10:32400`. Use the server's name, like `http://plex:32400` when it runs in Docker beside HolyArrs, or `http://host.docker.internal:32400` when it runs on the same computer outside HolyArrs' container.
+- **Add the same name and port under Also allow your own server** on Postarr's Plugins page, like `host.docker.internal:32400`. HolyArrs blocks every address on your own network until you add it there.
+
+Save, and Postarr restarts. On the **Postarr** page, choose **Automatic**: it says which servers are connected, and **Test the media servers and the picture sources** checks each address and key without changing anything.
+
+### 5. Use it
+
+- **Pick a poster:** open the **Postarr** page, or choose **Choose poster** in a movie's or show's **More** menu (HolyArrs 1.4.0 and newer).
+- **Badges:** choose which badges show and where on the **Badges** page.
+- **Automatic mode:** turn it on to keep the whole library up to date. The **Automatic** page shows what it is doing.
+
+### If something doesn't work
+
+| What you see | What to do |
+|---|---|
+| "The call to Emby was refused", "Plex refused" (or the same for Jellyfin) | Add the server's name and port under **Also allow your own server**, and check the key belongs to an administrator |
+| A media server address is refused | Write it as a name, not as numbers (see step 4) |
+| A show appears once per season in Emby or Jellyfin, and only one of them gets the poster | The TV library points at each show's own folder. Point it at the folder that holds all your show folders, then scan the library again |
+| No posters to pick from | Check the **TMDB API key**. **Test the media servers and the picture sources**, on Postarr's **Automatic** page, checks each key |
+
 ## What it needs
 
 | | |
