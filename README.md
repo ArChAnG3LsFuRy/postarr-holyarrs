@@ -4,6 +4,8 @@ Better posters and backgrounds for your movies and shows, with quality and ratin
 
 This is the HolyArrs plugin version of [Postarr](https://github.com/ArChAnG3LsFuRy/postarr).
 
+![Movies in HolyArrs with Postarr's posters and quality badges](docs/screenshots/library.jpg)
+
 ## What it does
 
 - **Pick by hand.** Open the Postarr page, or choose **Choose poster** in a movie's or show's More menu (HolyArrs 1.4.0 and newer). The choices come from TMDB, plus FanArt.tv and TheTVDB when you add their keys. Posters without words can be listed first, and season posters can be picked too.
@@ -13,6 +15,24 @@ This is the HolyArrs plugin version of [Postarr](https://github.com/ArChAnG3LsFu
 - **A poster for each version (Plex only).** When a movie or show is in more than one Plex library (an HD and a 4K one, say), every version gets the poster with badges for its own file, and you can give any one version a poster of its own: pick its library under **Plex version** on the poster page. HolyArrs, Emby and Jellyfin keep one poster for all versions.
 - **Collections.** Collection posters, and automatic collections from MDBList and Trakt lists, made in Plex.
 - **Import.** Bring in posters, badge settings and collections from a Postarr app backup.
+
+## Screenshots
+
+**Choose a poster.** Every choice for a title, with where it comes from and its size. For a title in more than one Plex library, **Plex version** gives one version a poster of its own.
+
+![Choosing a poster for Avengers: Endgame](docs/screenshots/choose-poster.jpg)
+
+**Badges.** Turn badges on, then drag them where you want them on the poster.
+
+![The Badges page](docs/screenshots/badges.jpg)
+
+**Automatic mode.** What Postarr is doing right now, and which media servers are connected.
+
+![The Automatic page](docs/screenshots/automatic.jpg)
+
+**Every title in one place.** Open any movie or show to pick its poster or background.
+
+![Postarr's list of titles](docs/screenshots/titles.jpg)
 
 ## Install and set up
 
