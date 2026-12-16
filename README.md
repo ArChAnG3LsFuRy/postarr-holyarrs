@@ -71,12 +71,23 @@ Fill in the address and key for each server you use:
 | Emby | **Emby address** | **Emby API key** | In Emby: **Settings**, **Advanced**, **API Keys**, then **New API Key** |
 | Jellyfin | **Jellyfin address** | **Jellyfin API key** | In Jellyfin: **Dashboard**, **API Keys**, then **+** |
 
-Two things to get right for each server:
+**Write the address as a name, not as numbers.** HolyArrs refuses addresses like `http://192.168.1.10:32400`. Use the server's name, like `http://plex:32400` when it runs in Docker beside HolyArrs, or `http://host.docker.internal:32400` when it runs on the same computer outside HolyArrs' container.
 
-- **Write the address as a name, not as numbers.** HolyArrs refuses addresses like `http://192.168.1.10:32400`. Use the server's name, like `http://plex:32400` when it runs in Docker beside HolyArrs, or `http://host.docker.internal:32400` when it runs on the same computer outside HolyArrs' container.
-- **Add the same name and port under Also allow your own server** on Postarr's Plugins page, like `host.docker.internal:32400`. HolyArrs blocks every address on your own network until you add it there.
+**Then let Postarr reach each server.** HolyArrs blocks every address on your own network until you allow it, so this step is needed even when the address and key are right:
 
-Save, and Postarr restarts. On the **Postarr** page, choose **Automatic**: it says which servers are connected, and **Test the media servers and the picture sources** checks each address and key without changing anything.
+1. In HolyArrs, open **System > Add-ons** and open **Postarr**.
+2. Under **Your choices**, find **Also allow your own server**.
+3. Type the server's name and port, **without** `http://`. One line per server:
+
+   | If the address setting is | Type this in Also allow your own server |
+   |---|---|
+   | `http://host.docker.internal:32400` (Plex) | `host.docker.internal:32400` |
+   | `http://emby:8096` (Emby) | `emby:8096` |
+   | `http://jellyfin:8096` (Jellyfin) | `jellyfin:8096` |
+
+4. Select **Save**.
+
+Save the settings too, and Postarr restarts. On the **Postarr** page, choose **Automatic**: it says which servers are connected, and **Test the media servers and the picture sources** checks each address and key without changing anything.
 
 ### 5. Use it
 
@@ -88,7 +99,7 @@ Save, and Postarr restarts. On the **Postarr** page, choose **Automatic**: it sa
 
 | What you see | What to do |
 |---|---|
-| "The call to Emby was refused", "Plex refused" (or the same for Jellyfin) | Add the server's name and port under **Also allow your own server**, and check the key belongs to an administrator |
+| "The call to Emby was refused", "Plex refused" (or the same for Jellyfin) | Add the server's name and port, without `http://`, under **Also allow your own server** (**System > Add-ons**, **Postarr**, **Your choices**; see step 4), and check the key belongs to an administrator |
 | A media server address is refused | Write it as a name, not as numbers (see step 4) |
 | A show appears once per season in Emby or Jellyfin, and only one of them gets the poster | The TV library points at each show's own folder. Point it at the folder that holds all your show folders, then scan the library again |
 | No posters to pick from | Check the **TMDB API key**. **Test the media servers and the picture sources**, on Postarr's **Automatic** page, checks each key |
