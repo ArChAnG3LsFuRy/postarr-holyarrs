@@ -85,7 +85,7 @@
     head.append(tabBox, search, collBtn, acBtn, autoBtn, badgeBtn);
     app.appendChild(head);
     if (D.error) app.appendChild(el('p', 'note bad', D.error));
-    else if (!D.has_key) app.appendChild(el('p', 'note bad', 'Add your TMDB API key in the plugin\'s settings (Plugins → Postarr → Settings), then open this page again.'));
+    else if (!D.has_key) app.appendChild(el('p', 'note bad', 'Add your TMDB API key in the plugin\'s settings (System → Add-ons → Postarr → Settings), then open this page again.'));
     app.append(msg, grid);
     draw();
   }
@@ -704,7 +704,7 @@
     app.appendChild(feed);
     app.appendChild(el('h3', '', 'Media servers'));
     if (D.plex_problem) app.appendChild(el('p', 'note bad', 'Plex: ' + D.plex_problem));
-    else if (!D.plex_on) app.appendChild(el('p', 'note', 'Plex is not set up. To send posters and season posters to Plex as well, add your Plex address and token in the plugin’s settings (Plugins → Postarr → Settings), and add the same address under “Also allow your own server”.'));
+    else if (!D.plex_on) app.appendChild(el('p', 'note', 'Plex is not set up. To send posters and season posters to Plex as well, add your Plex address and token in the plugin’s settings (System → Add-ons → Postarr → Settings). Then, under Your choices on the same page, type its name and port without http://, such as host.docker.internal:32400, in “Also allow your own server” and select Save.'));
     else if (D.plex_tested) app.appendChild(el('p', 'note good', 'Plex answered. It has ' + D.plex_titles + ' movies and shows' + (D.plex_all != null ? ', and ' + D.plex_found + ' of your ' + D.plex_all + ' HolyArrs titles were found there' : '') + '. Nothing was changed.'));
     else app.appendChild(el('p', 'note good', 'Plex is connected: ' + D.plex_titles + ' movies and shows found there. Posters go to Plex too, and with automatic mode on each season gets its own poster.'));
     (D.servers || []).forEach(function (s) {

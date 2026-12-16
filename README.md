@@ -38,14 +38,14 @@ This is the HolyArrs plugin version of [Postarr](https://github.com/ArChAnG3LsFu
 
 ### 1. Install
 
-On the **Plugins** page in HolyArrs, find **Postarr**, install it and approve what it asks for. (Postarr shows there once it is listed in the HolyArrs plugin catalog.)
+In HolyArrs, open **System > Add-ons**, **Plugins** tab. Select **Install** next to **Postarr** and approve what it asks for.
 
 ### 2. Add your TMDB key
 
 Postarr needs one key, from TMDB. It is free.
 
 1. Make an account at [themoviedb.org](https://www.themoviedb.org/signup), then open [Settings, API](https://www.themoviedb.org/settings/api) and ask for a key.
-2. On the Plugins page, open Postarr and paste it into **TMDB API key**. The short "API Key" and the long "API Read Access Token" both work.
+2. In **System > Add-ons**, open **Postarr**, select **Settings** and paste it into **TMDB API key**. The short "API Key" and the long "API Read Access Token" both work.
 
 Set **Poster language** to a two-letter code, like `en`, to list posters in that language first.
 
@@ -77,15 +77,17 @@ Fill in the address and key for each server you use:
 
 1. In HolyArrs, open **System > Add-ons** and open **Postarr**.
 2. Under **Your choices**, find **Also allow your own server**.
-3. Type the server's name and port, **without** `http://`. One line per server:
-
-   | If the address setting is | Type this in Also allow your own server |
-   |---|---|
-   | `http://host.docker.internal:32400` (Plex) | `host.docker.internal:32400` |
-   | `http://emby:8096` (Emby) | `emby:8096` |
-   | `http://jellyfin:8096` (Jellyfin) | `jellyfin:8096` |
-
+3. Type the same name and port you put in the address setting, **without** `http://`. One line per server.
 4. Select **Save**.
+
+What the name is depends on where each server runs, not on which server it is:
+
+| Where the server runs | Address setting | Also allow your own server |
+|---|---|---|
+| On the same computer as HolyArrs, not in Docker | `http://host.docker.internal:32400` | `host.docker.internal:32400` |
+| In Docker, on the same Docker network as HolyArrs | `http://plex:32400` (its container name) | `plex:32400` |
+
+So if Plex, Emby and Jellyfin all run on the same computer, all three lines start with `host.docker.internal` and differ only in the port. Use the port each server really uses: Plex's is usually `32400`, Emby's and Jellyfin's `8096` (if both run on one computer, one of them will have another, such as `8097`).
 
 Save the settings too, and Postarr restarts. On the **Postarr** page, choose **Automatic**: it says which servers are connected, and **Test the media servers and the picture sources** checks each address and key without changing anything.
 

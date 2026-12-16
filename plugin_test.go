@@ -1645,3 +1645,22 @@ func TestBackgroundComesFirst(t *testing.T) {
 		srv.Close()
 	}
 }
+
+// The connection messages say what to type under Also allow your own server,
+// taken from the address in the settings, and where that box is.
+func TestAllowHint(t *testing.T) {
+	for _, c := range []struct{ base, example, want string }{
+		{"http://host.docker.internal:32400", "plex:32400", "type host.docker.internal:32400 ("},
+		{"http://jellyfin:8096", "jellyfin:8096", "type jellyfin:8096 ("},
+		{"http://192.168.1.10:8097", "emby:8096", "type emby:8096 ("}, // numbers are never allowed: the example instead
+		{"", "plex:32400", "type plex:32400 ("},
+	} {
+		h := allowHint(c.base, c.example)
+		if !strings.Contains(h, c.want) || !strings.Contains(h, "without http://") || !strings.Contains(h, "System > Add-ons, Postarr, Your choices") {
+			t.Errorf("allowHint(%q) = %q", c.base, h)
+		}
+	}
+	if p := newPlex("http://10.0.0.5:32400", "t"); !strings.Contains(p.bad, "type plex:32400 (") {
+		t.Errorf("numbered Plex address: %q", p.bad)
+	}
+}

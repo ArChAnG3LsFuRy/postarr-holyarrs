@@ -50,7 +50,7 @@ func newPlex(base, token string) *plex {
 	p := &plex{base: base, token: strings.TrimSpace(token), c: &http.Client{Timeout: 60 * time.Second}}
 	// HolyArrs lets a plugin reach names only, never an address written as numbers.
 	if u, err := url.Parse(base); err == nil && net.ParseIP(u.Hostname()) != nil {
-		p.bad = "the Plex address is written as numbers (" + u.Hostname() + "), and HolyArrs only lets a plugin reach a name. Use the server's name instead, like http://plex:32400, and add the same name and port under Also allow your own server"
+		p.bad = "the Plex address is written as numbers (" + u.Hostname() + "), and HolyArrs only lets a plugin reach a name. Use the server's name instead, like http://plex:32400 (or http://host.docker.internal:32400 when Plex runs on the same computer outside Docker), then " + allowHint("", "plex:32400")
 	}
 	return p
 }
@@ -79,7 +79,7 @@ func (p *plex) do(ctx context.Context, method, path string, body []byte, ctype s
 	}
 	resp, err := p.c.Do(req)
 	if err != nil {
-		return errors.New("could not reach Plex; check its address, and that HolyArrs lets this plugin reach it (Plugins, Postarr, Also allow your own server)")
+		return errors.New("could not reach Plex; check its address, and " + allowHint(p.base, "plex:32400"))
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
@@ -90,7 +90,7 @@ func (p *plex) do(ctx context.Context, method, path string, body []byte, ctype s
 	case resp.StatusCode == http.StatusUnauthorized:
 		return errors.New("Plex did not accept the token")
 	case resp.StatusCode == http.StatusForbidden:
-		return fmt.Errorf("Plex refused %s (403%s); if every call to Plex is refused, add the Plex name and port under Also allow your own server (Plugins, Postarr), or check the token is the server owner's", call, brief(raw))
+		return fmt.Errorf("Plex refused %s (403%s); if every call to Plex is refused, %s, or check the token is the server owner's", call, brief(raw), allowHint(p.base, "plex:32400"))
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
 		return fmt.Errorf("Plex answered %d to %s%s", resp.StatusCode, call, brief(raw))
 	}

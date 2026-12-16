@@ -90,9 +90,20 @@ func newMB(kind, name, base, key string) *mbServer {
 	m := &mbServer{kind: kind, name: name, base: base, key: strings.TrimSpace(key), c: &http.Client{Timeout: 60 * time.Second}}
 	// HolyArrs lets a plugin reach names only, never an address written as numbers.
 	if u, err := url.Parse(base); err == nil && net.ParseIP(u.Hostname()) != nil {
-		m.bad = "the " + name + " address is written as numbers (" + u.Hostname() + "), and HolyArrs only lets a plugin reach a name. Use the server's name instead, like http://" + kind + ":8096, and add the same name and port under Also allow your own server"
+		m.bad = "the " + name + " address is written as numbers (" + u.Hostname() + "), and HolyArrs only lets a plugin reach a name. Use the server's name instead, like http://" + kind + ":8096 (or http://host.docker.internal:8096 when " + name + " runs on the same computer outside Docker), then " + allowHint("", kind+":8096")
 	}
 	return m
+}
+
+// allowHint says where in HolyArrs the owner lets this plugin reach a server
+// on their own network, and what to type there: the name and port from the
+// address in the settings, or the example when that address can't be used.
+func allowHint(base, example string) string {
+	what := example
+	if u, err := url.Parse(base); err == nil && u.Host != "" && net.ParseIP(u.Hostname()) == nil {
+		what = u.Host
+	}
+	return "type " + what + " (the name and port, without http://) under Also allow your own server: in HolyArrs open System > Add-ons, Postarr, Your choices, then select Save"
 }
 
 func (m *mbServer) id() string    { return m.kind }
@@ -127,7 +138,7 @@ func (m *mbServer) do(ctx context.Context, method, path string, body []byte, cty
 	}
 	resp, err := m.c.Do(req)
 	if err != nil {
-		return errors.New("could not reach " + m.name + "; check its address, and that HolyArrs lets this plugin reach it (Plugins, Postarr, Also allow your own server)")
+		return errors.New("could not reach " + m.name + "; check its address, and " + allowHint(m.base, m.kind+":8096"))
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
@@ -135,7 +146,7 @@ func (m *mbServer) do(ctx context.Context, method, path string, body []byte, cty
 	case resp.StatusCode == http.StatusUnauthorized:
 		return errors.New(m.name + " did not accept the API key")
 	case resp.StatusCode == http.StatusForbidden:
-		return errors.New("the call to " + m.name + " was refused; add its name and port under Also allow your own server (Plugins, Postarr), or check the API key is an administrator's")
+		return errors.New("the call to " + m.name + " was refused; " + allowHint(m.base, m.kind+":8096") + ", or check the API key is an administrator's")
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
 		return fmt.Errorf("%s answered %d", m.name, resp.StatusCode)
 	}

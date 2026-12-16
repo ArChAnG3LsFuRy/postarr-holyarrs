@@ -1,19 +1,19 @@
 {
   "id": "postarr",
   "name": "Postarr",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "ArChAnG3LsFuRy",
   "description": "Better posters and backgrounds for your movies and shows, with quality and rating badges, kept up to date in HolyArrs, Plex, Emby and Jellyfin.",
   "long_description": "Postarr gives every movie and show in your HolyArrs library a better poster and background, and can keep them that way on its own.\n\nPick by hand: open the Postarr page, or choose Choose poster in a title's More menu (HolyArrs 1.4.0 and newer). The choices come from TMDB, plus FanArt.tv and TheTVDB when you add their keys. Posters without words can be listed first.\n\nBadges: add quality and rating badges to posters, such as resolution, HDR, audio, IMDb, Rotten Tomatoes and Metacritic scores, content rating, edition, awards and the IMDb Top 250. You choose which badges show and where they go.\n\nAutomatic mode: checks the library on a schedule and whenever HolyArrs changes a title. It picks a poster for titles you haven't picked yourself, redraws badges when a file or rating changes, and puts your poster back if HolyArrs replaces it.\n\nMedia servers: posters and season posters can also go to Plex, and posters, backgrounds and season posters to Emby and Jellyfin. Collections and automatic collections from MDBList and Trakt lists are made in Plex.\n\nA poster per version (Plex only): when a title is in more than one Plex library, such as an HD and a 4K one, each version gets badges for its own file, and you can give any version a poster of its own. HolyArrs, Emby and Jellyfin keep one poster for all versions.\n\nIt can also bring in posters and badge settings from a Postarr app backup. It needs a free TMDB API key; every other key is optional.",
   "how_it_works": [
     "Install the plugin, open its settings and paste your free TMDB API key.",
     "Optional: add FanArt.tv, TheTVDB, OMDb, MDBList or Trakt keys for more posters, badges and lists.",
-    "Optional: add Plex, Emby or Jellyfin, and add each address under Also allow your own server.",
+    "Optional: add Plex, Emby or Jellyfin. Then under this plugin's Your choices, type each one's name and port, without http://, in Also allow your own server.",
     "Start the plugin and open the Postarr page, or use Choose poster in a title's More menu.",
     "Pick a poster or background. It is saved to HolyArrs and sent to your media servers.",
     "Set the badges on the Badges page, then turn on Automatic mode to keep the whole library up to date."
   ],
-  "whats_new": "First release: poster and background picking, badges, automatic mode, Plex, Emby and Jellyfin, collections, Choose poster in each title's More menu, and a poster per version in Plex (Plex only).",
+  "whats_new": "Clearer setup: the settings, setup steps and connection messages now say where to allow Plex, Emby and Jellyfin (System, Add-ons, Postarr, Your choices, Also allow your own server) and what to type there.",
   "category": "Library",
   "developers": ["ArChAnG3LsFuRy"],
   "licence": "MIT",
@@ -36,11 +36,11 @@
     { "key": "trakt_client_id", "label": "Trakt Client ID", "type": "secret", "help": "Optional. Lets automatic collections follow public Trakt lists." },
     { "key": "language", "label": "Poster language", "type": "text", "default": "en", "help": "Two-letter code. Posters in this language are listed first." },
     { "key": "scan_minutes", "label": "Check the library every (minutes)", "type": "number", "default": 30, "help": "With automatic mode on, how often every title is checked for a new file, poster or badge. 5 or more." },
-    { "key": "plex_url", "label": "Plex address", "type": "text", "help": "Optional. Like http://plex:32400. Also add it under Also allow your own server." },
+    { "key": "plex_url", "label": "Plex address", "type": "text", "help": "Optional. Like http://plex:32400. Also type plex:32400 (no http://) under Your choices, Also allow your own server, and select Save." },
     { "key": "plex_token", "label": "Plex token", "type": "secret", "help": "Optional. Your X-Plex-Token. With both set, posters are sent to Plex too." },
-    { "key": "emby_url", "label": "Emby address", "type": "text", "help": "Optional. Like http://emby:8096. Also add it under Also allow your own server." },
+    { "key": "emby_url", "label": "Emby address", "type": "text", "help": "Optional. Like http://emby:8096. Also type emby:8096 (no http://) under Your choices, Also allow your own server, and select Save." },
     { "key": "emby_api_key", "label": "Emby API key", "type": "secret", "help": "Optional. From Emby: Settings, Advanced, API Keys. With both set, posters, backgrounds and season posters are sent to Emby too." },
-    { "key": "jellyfin_url", "label": "Jellyfin address", "type": "text", "help": "Optional. Like http://jellyfin:8096. Also add it under Also allow your own server." },
+    { "key": "jellyfin_url", "label": "Jellyfin address", "type": "text", "help": "Optional. Like http://jellyfin:8096. Also type jellyfin:8096 (no http://) under Your choices, Also allow your own server, and select Save." },
     { "key": "jellyfin_api_key", "label": "Jellyfin API key", "type": "secret", "help": "Optional. From Jellyfin: Dashboard, API Keys. With both set, posters, backgrounds and season posters are sent to Jellyfin too." }
   ]
 }
