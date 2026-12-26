@@ -52,7 +52,7 @@
       var q = s.q.trim().toLowerCase();
       grid.textContent = '';
       var rows = titles.filter(function (t) {
-        return (s.kind === 'movie' ? t.kind === 'movie' : t.kind !== 'movie') && (!q || t.name.toLowerCase().indexOf(q) >= 0);
+        return t.kind === s.kind && (!q || t.name.toLowerCase().indexOf(q) >= 0);
       }).sort(function (a, b) { return a.name.localeCompare(b.name); });
       rows.forEach(function (t) {
         var b = el('button', 'row');
