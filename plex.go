@@ -79,7 +79,7 @@ func (p *plex) do(ctx context.Context, method, path string, body []byte, ctype s
 	}
 	resp, err := p.c.Do(req)
 	if err != nil {
-		return errors.New("could not reach Plex; check its address, and " + allowHint(p.base, "plex:32400"))
+		return errors.New("could not reach Plex; check that it is running and its address is right, and " + allowHint(p.base, "plex:32400"))
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
@@ -90,7 +90,7 @@ func (p *plex) do(ctx context.Context, method, path string, body []byte, ctype s
 	case resp.StatusCode == http.StatusUnauthorized:
 		return errors.New("Plex did not accept the token")
 	case resp.StatusCode == http.StatusForbidden:
-		return fmt.Errorf("Plex refused %s (403%s); if every call to Plex is refused, %s, or check the token is the server owner's", call, brief(raw), allowHint(p.base, "plex:32400"))
+		return fmt.Errorf("Plex refused %s (403%s); if every call to Plex is refused, check that it is running. If it is, %s, or check the token is the server owner's", call, brief(raw), allowHint(p.base, "plex:32400"))
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
 		return fmt.Errorf("Plex answered %d to %s%s", resp.StatusCode, call, brief(raw))
 	}
@@ -248,6 +248,17 @@ func (p *plex) load(ctx context.Context, force bool) error {
 	p.back, p.secs, p.marks, p.copies, p.libs = back, keys, marks, copies, libs
 	p.mu.Unlock()
 	return nil
+}
+
+// recheck reads the list of titles again now, unless that was only just done.
+func (p *plex) recheck(ctx context.Context) error {
+	p.mu.Lock()
+	recent := time.Since(p.read) < justRead
+	p.mu.Unlock()
+	if recent {
+		return nil
+	}
+	return p.load(ctx, true)
 }
 
 // ready makes sure there is a list of Plex's titles to look in. Reading the

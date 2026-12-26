@@ -101,7 +101,8 @@ Save the settings too, and Postarr restarts. On the **Postarr** page, choose **A
 
 | What you see | What to do |
 |---|---|
-| "The call to Emby was refused", "Plex refused" (or the same for Jellyfin) | Add the server's name and port, without `http://`, under **Also allow your own server** (**System > Add-ons**, **Postarr**, **Your choices**; see step 4), and check the key belongs to an administrator |
+| "The call to Emby was refused", "Plex refused" (or the same for Jellyfin) | Check that the server is running. If it is, add the server's name and port, without `http://`, under **Also allow your own server** (**System > Add-ons**, **Postarr**, **Your choices**; see step 4), and check the key belongs to an administrator |
+| "Not sent to Plex" (or Emby, Jellyfin) after picking a picture | The message says why: the server is off, or it doesn't have the title yet. In automatic mode a missed poster is sent at a later check; otherwise pick it again |
 | A media server address is refused | Write it as a name, not as numbers (see step 4) |
 | A show appears once per season in Emby or Jellyfin, and only one of them gets the poster | The TV library points at each show's own folder. Point it at the folder that holds all your show folders, then scan the library again |
 | No posters to pick from | Check the **TMDB API key**. **Test the media servers and the picture sources**, on Postarr's **Automatic** page, checks each key |

@@ -639,6 +639,7 @@ type applyJob struct {
 	File    string
 	done    chan struct{}
 	err     error
+	missed  string // the media servers that did not get it, in words
 }
 
 func (a *app) startJob(titleID int64, art, file string, auto bool) (string, *applyJob) {
@@ -658,6 +659,7 @@ func (a *app) startJob(titleID int64, art, file string, auto bool) (string, *app
 		defer cancel()
 		t, err := a.hub.one(ctx, titleID)
 		if err == nil {
+			a.lookAgain(ctx, t)
 			if n, ok := seasonOf(art); ok {
 				err = a.drawSeason(ctx, t, n, file, auto)
 			} else if v, ok := versionOf(art); ok {
@@ -665,6 +667,9 @@ func (a *app) startJob(titleID int64, art, file string, auto bool) (string, *app
 			} else {
 				_, err = a.draw(ctx, t, art, file, auto, true)
 			}
+		}
+		if err == nil {
+			st.missed = a.missed(ctx, t, art)
 		}
 		if err != nil {
 			log.Printf("title %d: could not save the %s: %v", titleID, art, err)
@@ -796,6 +801,9 @@ func (a *app) after(ctx context.Context, st *applyJob, saved, problem string) ma
 	v := a.pickView(ctx, st.TitleID, st.Art, saved, problem, 0)
 	if _, ok := versionOf(st.Art); ok && saved == "" && problem == "" {
 		v["reset"] = true // a version given back the title's poster
+	}
+	if saved != "" && st.missed != "" {
+		v["missed"] = st.missed
 	}
 	return v
 }

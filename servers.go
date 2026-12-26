@@ -30,6 +30,8 @@ type server interface {
 	on() bool
 	// load reads the server's movies and shows; force asks afresh.
 	load(ctx context.Context, force bool) error
+	// recheck reads the list again now, unless that was only just done.
+	recheck(ctx context.Context) error
 	// state is for the page: how many titles the server has, or what is wrong.
 	state() (titles int, problem string)
 	// find gives the server's item for a HolyArrs title, or "" when it hasn't got it.
@@ -55,6 +57,93 @@ func (a *app) serversOn() []server {
 		}
 	}
 	return out
+}
+
+// justRead is how recent a server's list of titles has to be for a title
+// missing from it to be taken as not there.
+const justRead = 10 * time.Second
+
+// lookAgain is for a picture picked by hand. The media servers' lists of
+// titles are kept for a quarter of an hour, so a title added since the last
+// look is not in them yet: a server whose list doesn't have the title is
+// asked for a new list before the picture is sent.
+func (a *app) lookAgain(ctx context.Context, t title) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	again := func(name string, find func(context.Context, title) (string, error), recheck func(context.Context) error) {
+		if item, err := find(ctx, t); err != nil || item != "" {
+			return
+		}
+		if err := recheck(ctx); err != nil {
+			log.Printf("%s: not in %s's list, and a new list could not be read: %v", t.Name, name, err)
+		}
+	}
+	if a.plex.on() {
+		again("Plex", a.plex.find, a.plex.recheck)
+	}
+	for _, s := range a.serversOn() {
+		again(s.label(), s.find, s.recheck)
+	}
+}
+
+// missed says, in words for the page, which media servers did not get the
+// poster or background just picked for a title, and why. It is empty when
+// all of them did.
+func (a *app) missed(ctx context.Context, t title, art string) string {
+	if art != "poster" && art != "backdrop" {
+		return ""
+	}
+	// The lists are there already unless a server is off; the page is waiting.
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	const (
+		silent = "it could not be asked. Check that it is running; the Automatic page says more"
+		absent = "it doesn't have this title yet"
+		failed = "it did not take the picture. Check that it is running"
+	)
+	c := a.st.chosen(t.ID)
+	var out []string
+	add := func(name, why string) { out = append(out, "Not sent to "+name+": "+why+".") }
+	// The regular checks send what is missing, but only run in automatic
+	// mode, and they don't send backgrounds to Plex.
+	later := a.st.auto()
+	if a.plex.on() {
+		item, err := a.plex.find(ctx, t)
+		n := len(out)
+		switch {
+		case err != nil:
+			add("Plex", silent)
+		case item == "":
+			add("Plex", absent)
+		case art == "poster" && c.PlexSig == "":
+			add("Plex", failed)
+		}
+		if len(out) > n && art == "backdrop" {
+			later = false
+		}
+	}
+	for _, s := range a.serversOn() {
+		item, err := s.find(ctx, t)
+		has := c.Sig != "" && c.Sent[s.id()] == c.Sig
+		if art == "backdrop" {
+			has = c.BackSent[s.id()] == c.Backdrop
+		}
+		switch {
+		case err != nil:
+			add(s.label(), silent)
+		case item == "":
+			add(s.label(), absent)
+		case !has:
+			add(s.label(), failed)
+		}
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	if later {
+		return strings.Join(out, " ") + " Automatic mode sends it at a later check."
+	}
+	return strings.Join(out, " ") + " Pick it again later to send it."
 }
 
 // mbServer talks to Emby or Jellyfin. The two grew from one program
@@ -138,7 +227,7 @@ func (m *mbServer) do(ctx context.Context, method, path string, body []byte, cty
 	}
 	resp, err := m.c.Do(req)
 	if err != nil {
-		return errors.New("could not reach " + m.name + "; check its address, and " + allowHint(m.base, m.kind+":8096"))
+		return errors.New("could not reach " + m.name + "; check that it is running and its address is right, and " + allowHint(m.base, m.kind+":8096"))
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
@@ -146,7 +235,7 @@ func (m *mbServer) do(ctx context.Context, method, path string, body []byte, cty
 	case resp.StatusCode == http.StatusUnauthorized:
 		return errors.New(m.name + " did not accept the API key")
 	case resp.StatusCode == http.StatusForbidden:
-		return errors.New("the call to " + m.name + " was refused; " + allowHint(m.base, m.kind+":8096") + ", or check the API key is an administrator's")
+		return errors.New("the call to " + m.name + " was refused; check that it is running. If it is, " + allowHint(m.base, m.kind+":8096") + ", or check the API key is an administrator's")
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
 		return fmt.Errorf("%s answered %d", m.name, resp.StatusCode)
 	}
@@ -222,6 +311,16 @@ func (m *mbServer) load(ctx context.Context, force bool) error {
 	m.index, m.read, m.status = idx, time.Now(), ""
 	m.mu.Unlock()
 	return nil
+}
+
+func (m *mbServer) recheck(ctx context.Context) error {
+	m.mu.Lock()
+	recent := time.Since(m.read) < justRead
+	m.mu.Unlock()
+	if recent {
+		return nil
+	}
+	return m.load(ctx, true)
 }
 
 // ready makes sure there is a list of the server's titles to look in: once

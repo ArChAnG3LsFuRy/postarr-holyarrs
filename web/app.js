@@ -160,6 +160,7 @@
     else if (D.saved && isVersion) app.appendChild(el('p', 'note good', 'Saved. Plex now uses this poster for the ' + versionName + ' version of ' + (t.name || 'this title') + ' only.'));
     else if (D.saved && isSeason) app.appendChild(el('p', 'note good', 'Saved. Your media server now uses this poster for ' + seasonName + ' of ' + (t.name || 'this show') + '.'));
     else if (D.saved) app.appendChild(el('p', 'note good', 'Saved. HolyArrs now uses this ' + (D.art === 'backdrop' ? 'background' : 'poster') + ' for ' + (t.name || 'this title') + '.'));
+    if (D.saved && D.missed) app.appendChild(el('p', 'note bad', D.missed));
     if (isSeason && !D.error) app.appendChild(el('p', 'note', 'Season posters are sent to your media server (Plex, Emby or Jellyfin). HolyArrs itself has no season posters.'));
     if (isSeason && D.auto_on && D.current) {
       var sh = el('p', 'note');

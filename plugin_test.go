@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestTitlesShapes(t *testing.T) {
@@ -1662,5 +1663,130 @@ func TestAllowHint(t *testing.T) {
 	}
 	if p := newPlex("http://10.0.0.5:32400", "t"); !strings.Contains(p.bad, "type plex:32400 (") {
 		t.Errorf("numbered Plex address: %q", p.bad)
+	}
+}
+
+// A title picked for before Postarr's list of Plex's titles has it (Plex only
+// just added it) still goes to Plex, and the page says so when a media server
+// did not get the picture.
+func TestPickForNewArrival(t *testing.T) {
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/titles/1" {
+			_, _ = io.WriteString(w, `{"id":1,"kind":"movie","name":"Ghost Soldier","ids":{"tmdb":603}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer hubSrv.Close()
+	var mu sync.Mutex
+	inPlex, refuse, reads := false, false, 0
+	var toPlex, toEmby []string
+	plexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.URL.Path == "/library/sections":
+			_, _ = io.WriteString(w, `{"MediaContainer":{"Directory":[{"key":"1","type":"movie"}]}}`)
+		case r.URL.Path == "/library/sections/1/all" && r.Method == "GET":
+			reads++
+			if inPlex {
+				_, _ = io.WriteString(w, `{"MediaContainer":{"Metadata":[{"ratingKey":"10","type":"movie","Guid":[{"id":"tmdb://603"}]}]}}`)
+			} else {
+				_, _ = io.WriteString(w, `{"MediaContainer":{"Metadata":[]}}`)
+			}
+		case r.Method == "POST" && refuse:
+			w.WriteHeader(403)
+		case r.Method == "POST":
+			toPlex = append(toPlex, r.URL.Path)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer plexSrv.Close()
+	embySrv := fakeMB("emby", &toEmby)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 600, 900)), nil); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	emby := newEmby(embySrv.URL, "key")
+	emby.bad = ""
+	ctx := context.Background()
+	a := &app{tmdb: newTMDB("k", ""), jobs: map[string]*applyJob{}, st: openStore(dir), data: dir, hub: newHub(hubSrv.URL, "x"), ctx: ctx,
+		pending: map[int64]bool{}, qcache: map[int64]qEntry{}, plex: newPlex(plexSrv.URL, "tok"), more: newExtra("", ""), servers: []server{emby}}
+	a.plex.bad = ""
+	a.tmdb.c = &http.Client{Transport: fakePictures{buf.Bytes()}}
+	a.st.setLayout(layout{})
+	age := func(d time.Duration) {
+		a.plex.mu.Lock()
+		a.plex.read = time.Now().Add(-d)
+		a.plex.mu.Unlock()
+	}
+	pick := func(art, file string) *applyJob {
+		t.Helper()
+		_, st := a.startJob(1, art, file, false)
+		<-st.done
+		if st.err != nil {
+			t.Fatalf("%s %s: %v", art, file, st.err)
+		}
+		return st
+	}
+	if err := a.plex.load(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plex hasn't got it, and that was only just looked up: not asked again.
+	st := pick("poster", "first12345.jpg")
+	if reads != 1 || len(toPlex) != 0 || len(toEmby) != 1 {
+		t.Fatalf("not in Plex: %d reads, plex %v emby %v", reads, toPlex, toEmby)
+	}
+	if want := "Not sent to Plex: it doesn't have this title yet. Pick it again later to send it."; st.missed != want {
+		t.Fatalf("missed = %q, want %q", st.missed, want)
+	}
+	if v := a.after(ctx, st, st.File, ""); v["missed"] != st.missed {
+		t.Fatalf("the page was not told: %v", v["missed"])
+	}
+	// In automatic mode a poster is sent later; a background for Plex is not.
+	a.st.change(func(s *saved) { s.Auto = true })
+	if m := pick("poster", "first12345.jpg").missed; !strings.HasSuffix(m, "Automatic mode sends it at a later check.") {
+		t.Fatalf("poster, automatic: %q", m)
+	}
+	if m := pick("backdrop", "backdrop12.jpg").missed; !strings.HasPrefix(m, "Not sent to Plex:") || !strings.HasSuffix(m, "Pick it again later to send it.") {
+		t.Fatalf("background, automatic: %q", m)
+	}
+
+	// Plex adds it; Postarr's list is a few minutes old, so not due a new
+	// read. The very same poster picked again goes to Plex all the same.
+	mu.Lock()
+	inPlex = true
+	mu.Unlock()
+	age(5 * time.Minute)
+	st = pick("poster", "first12345.jpg")
+	if fmt.Sprint(toPlex) != "[/library/metadata/10/posters]" || st.missed != "" || reads != 2 {
+		t.Fatalf("new in Plex: sent %v, missed %q, %d reads", toPlex, st.missed, reads)
+	}
+	// Known to be there: the list is not read again for each pick.
+	age(5 * time.Minute)
+	if pick("poster", "second1234.jpg"); reads != 2 || len(toPlex) != 2 {
+		t.Fatalf("already known: %d reads, plex %v", reads, toPlex)
+	}
+
+	// Plex refuses, and Emby is switched off: each is named.
+	mu.Lock()
+	refuse = true
+	mu.Unlock()
+	embySrv.Close()
+	m := pick("poster", "third12345.jpg").missed
+	if !strings.Contains(m, "Not sent to Plex: it did not take the picture") || !strings.Contains(m, "Not sent to Emby: it did not take the picture") {
+		t.Fatalf("both failing: %q", m)
+	}
+	off := newEmby(embySrv.URL, "key")
+	off.bad = ""
+	a.servers = []server{off}
+	if m := pick("poster", "third12345.jpg").missed; !strings.Contains(m, "Not sent to Emby: it could not be asked. Check that it is running") {
+		t.Fatalf("Emby off from the start: %q", m)
+	}
+	if err := a.plex.do(ctx, http.MethodPost, "/x", nil, "", nil); err == nil || !strings.Contains(err.Error(), "check that it is running") {
+		t.Fatalf("a refusal should mention a server that is off: %v", err)
 	}
 }
