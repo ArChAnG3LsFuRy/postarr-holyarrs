@@ -1593,6 +1593,16 @@ func TestPlexCopies(t *testing.T) {
 		t.Fatal("artOK and versions")
 	}
 
+	// Plex can't say what one copy's file is like when the badges change:
+	// HolyArrs has the new poster at once, and Plex waits until it can.
+	sent = nil
+	n := fmt.Sprint(len(locks))
+	a.st.setLayout(layout{Resolution: badgeCfg{On: true, X: 0.04, Y: 0.05}})
+	refuse = "20"
+	check("Plex can't describe a copy", 5, "", n)
+	refuse = ""
+	check("Plex can again", 5, "10,20", fmt.Sprint(len(locks)+2))
+
 	// The error says which call it was and what Plex said, without tags.
 	refuse = "20"
 	_, _, err := a.plex.usesUpload(ctx, "20")
@@ -1998,5 +2008,221 @@ func TestPickWithTroubledServers(t *testing.T) {
 	}
 	if st = pick(a, 2, "s1"); st.err != nil || st.missed != "" {
 		t.Fatalf("season: %v %q", st.err, st.missed)
+	}
+}
+
+// fakeFull is HolyArrs with its limit of 8 open calls. A list of episodes
+// hangs while hang is on and, as in HolyArrs, keeps its place after the
+// plugin has given up on it.
+type fakeFull struct {
+	mu                      sync.Mutex
+	open, waits             int
+	most, refused, episodes int
+	hang, down, noScores    bool
+	saves                   []int64
+	free                    chan struct{}
+}
+
+func (f *fakeFull) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	f.mu.Lock()
+	if f.open >= 8 {
+		f.refused++
+		f.mu.Unlock()
+		w.WriteHeader(429)
+		_, _ = io.WriteString(w, `{"error":"this plugin has too many calls open; try again when one ends"}`)
+		return
+	}
+	f.open++
+	hang, down, noScores := f.hang, f.down, f.noScores
+	f.mu.Unlock()
+	defer func() { f.mu.Lock(); f.open--; f.mu.Unlock() }()
+	p := r.URL.Path
+	switch {
+	case p == "/api/v1/plugin-hooks/pages" && r.Method == "GET", p == "/api/v1/plugin-hooks/events":
+		if strings.HasSuffix(p, "pages") {
+			f.mu.Lock()
+			f.waits++
+			f.most = max(f.most, f.waits)
+			f.mu.Unlock()
+			defer func() { f.mu.Lock(); f.waits--; f.mu.Unlock() }()
+		}
+		select {
+		case <-time.After(300 * time.Millisecond):
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(204)
+	case down:
+		w.WriteHeader(503)
+	case strings.HasSuffix(p, "/episodes"):
+		f.mu.Lock()
+		f.episodes++
+		f.mu.Unlock()
+		if hang {
+			<-f.free
+			return
+		}
+		_, _ = io.WriteString(w, `[{"slots":[{"file":{"quality":{"resolution":2160}}}]}]`)
+	case strings.HasSuffix(p, "/artwork"):
+		var b struct {
+			ID int64 `json:"title_id"`
+		}
+		_ = json.Unmarshal(body, &b)
+		f.mu.Lock()
+		f.saves = append(f.saves, b.ID)
+		f.mu.Unlock()
+		_, _ = io.WriteString(w, `{}`)
+	case strings.HasPrefix(p, "/api/v1/titles/"):
+		id := strings.TrimPrefix(p, "/api/v1/titles/")
+		kind, files := "show", ""
+		if id == "50" {
+			kind, files = "movie", `,"slots":[{"file":{"quality":{"resolution":2160}}}]`
+		}
+		fmt.Fprintf(w, `{"id":%s,"kind":%q,"name":"T%s","ids":{"tmdb":6%s}%s}`, id, kind, id, id, files)
+	case noScores && strings.HasPrefix(p, "/api/v1/extras/"):
+		w.WriteHeader(404)
+	default:
+		_, _ = io.WriteString(w, `{}`)
+	}
+}
+
+func (f *fakeFull) set(change func()) { f.mu.Lock(); change(); f.mu.Unlock() }
+func (f *fakeFull) saved() int        { f.mu.Lock(); defer f.mu.Unlock(); return len(f.saves) }
+
+// fullApp is a Postarr joined to f, with only the resolution badge on.
+func fullApp(t *testing.T, f *fakeFull) *app {
+	t.Helper()
+	f.free = make(chan struct{})
+	srv := httptest.NewServer(f)
+	t.Cleanup(func() { close(f.free); srv.Close() })
+	was := [3]time.Duration{busyTime, readTime, restTime}
+	busyTime, readTime, restTime = 3*time.Second, 150*time.Millisecond, 400*time.Millisecond
+	t.Cleanup(func() { busyTime, readTime, restTime = was[0], was[1], was[2] })
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 600, 900)), nil); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	a := &app{tmdb: newTMDB("k", ""), jobs: map[string]*applyJob{}, st: openStore(dir), data: dir, hub: newHub(srv.URL, "x"), ctx: ctx,
+		pending: map[int64]bool{}, qcache: map[int64]qEntry{}, plex: newPlex("", ""), more: newExtra("", "")}
+	a.tmdb.c = &http.Client{Transport: fakePictures{buf.Bytes()}}
+	lay := layout{}
+	lay.Resolution.On = true
+	a.st.setLayout(lay)
+	return a
+}
+
+// A check that gets no answer about a title's files leaves its poster as it
+// is, badges and all; one picked by hand is saved whatever happens.
+func TestNoAnswerKeepsPoster(t *testing.T) {
+	f := &fakeFull{}
+	a := fullApp(t, f)
+	show := title{ID: 7, Kind: "show", Name: "Show", TMDB: 67}
+	film := title{ID: 50, Kind: "movie", Name: "Film", TMDB: 650}
+	forget := func() { a.mu.Lock(); a.qcache = map[int64]qEntry{}; a.mu.Unlock() }
+	ctx := a.ctx
+	for _, x := range []title{show, film} {
+		if _, err := a.draw(ctx, x, "poster", "picture123.jpg", false, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	good := map[int64]string{7: a.st.chosen(7).Sig, 50: a.st.chosen(50).Sig}
+	if f.saved() != 2 || good[7] == signature("picture123.jpg", quality{}, a.st.layout()) {
+		t.Fatalf("the posters should be saved with their badge: %d saved", f.saved())
+	}
+	unsure := func(step string, x title) {
+		t.Helper()
+		forget()
+		var un *unsureError
+		if _, err := a.syncOne(ctx, x, false); !errors.As(err, &un) || un.who != "HolyArrs" {
+			t.Fatalf("%s: %v", step, err)
+		}
+		if f.saved() != 2 || a.st.chosen(x.ID).Sig != good[x.ID] {
+			t.Fatalf("%s: the poster was drawn again", step)
+		}
+	}
+	f.set(func() { f.hang = true })
+	unsure("the episodes hang", show)
+	f.set(func() { f.hang, f.down = false, true })
+	unsure("HolyArrs fails", film)
+
+	// By hand: saved at once, though its badge can't be known.
+	forget()
+	if _, err := a.draw(ctx, show, "poster", "another12345.jpg", false, true); err == nil {
+		t.Fatal("HolyArrs is down, so the save itself should fail")
+	}
+	f.set(func() { f.hang, f.down = true, false })
+	time.Sleep(restTime + 50*time.Millisecond)
+	forget()
+	if _, err := a.draw(ctx, show, "poster", "another12345.jpg", false, true); err != nil || f.saved() != 3 {
+		t.Fatalf("a pick by hand: %v, %d saved", err, f.saved())
+	}
+
+	// All well again: the badge comes back, and then nothing more is sent.
+	f.set(func() { f.hang = false })
+	time.Sleep(2*restTime + 50*time.Millisecond)
+	for i := 0; i < 2; i++ {
+		forget()
+		if _, err := a.syncOne(ctx, show, false); err != nil || f.saved() != 4 {
+			t.Fatalf("after: %v, %d saved", err, f.saved())
+		}
+	}
+	// "No scores for that title" is an answer: nothing is held back for it.
+	f.set(func() { f.noScores = true })
+	forget()
+	if _, err := a.syncOne(ctx, film, false); err != nil || f.saved() != 4 {
+		t.Fatalf("no scores: %v, %d saved", err, f.saved())
+	}
+}
+
+// Hung lists of episodes don't use up HolyArrs' places: they are left alone
+// after the first, and a poster can still be saved with the page waiting.
+func TestHungEpisodesLeaveRoom(t *testing.T) {
+	f := &fakeFull{hang: true}
+	a := fullApp(t, f)
+	restTime = time.Minute
+	var wg sync.WaitGroup
+	ctx, stop := context.WithCancel(a.ctx)
+	defer func() { stop(); wg.Wait() }()
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); a.servePages(ctx) }()
+	}
+	wg.Add(1)
+	go func() { defer wg.Done(); a.listen(ctx) }()
+	for id := int64(1); id <= 12; id++ {
+		if q := a.hub.qualityOf(ctx, title{ID: id, Kind: "show", TMDB: 60 + id}); q.unsure != "HolyArrs" {
+			t.Fatalf("show %d: %q", id, q.unsure)
+		}
+	}
+	if err := a.hub.setArtwork(ctx, 1, "poster", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.episodes != 1 || f.refused != 0 || f.most != 2 {
+		t.Fatalf("%d lists asked for (want 1), %d calls refused (want 0), %d page waits at once (want 2)", f.episodes, f.refused, f.most)
+	}
+}
+
+// A call HolyArrs has no place for is made again until there is one.
+func TestBusyHolyArrs(t *testing.T) {
+	f := &fakeFull{open: 8}
+	a := fullApp(t, f)
+	go func() { time.Sleep(600 * time.Millisecond); f.set(func() { f.open = 0 }) }()
+	if err := a.hub.setArtwork(a.ctx, 1, "poster", []byte("x")); err != nil || f.saved() != 1 {
+		t.Fatalf("%v, %d saved", err, f.saved())
+	}
+	// With no place ever, it ends with HolyArrs' own words, in good time.
+	f.set(func() { f.open = 8 })
+	busyTime = 700 * time.Millisecond
+	start := time.Now()
+	if err := a.hub.setArtwork(a.ctx, 1, "poster", []byte("x")); hubStatus(err) != 429 || time.Since(start) > 2*time.Second {
+		t.Fatalf("%v after %v", err, time.Since(start))
+	}
+	if n := a.hub.short.Load(); n != 0 {
+		t.Fatalf("%d calls still counted as waiting", n)
 	}
 }

@@ -35,8 +35,9 @@ var (
 // omdbDaily keeps well under OMDb's free 1,000 questions a day.
 const omdbDaily = 800
 
-// tmdbFacts asks TMDB about one title, and remembers the answer for half a day.
-func (a *app) tmdbFacts(ctx context.Context, t title) facts {
+// tmdbFacts asks TMDB about one title, and remembers the answer for half a
+// day. It is false when TMDB doesn't answer and never has.
+func (a *app) tmdbFacts(ctx context.Context, t title) (facts, bool) {
 	kind := "tv"
 	if t.Kind == "movie" {
 		kind = "movie"
@@ -46,7 +47,7 @@ func (a *app) tmdbFacts(ctx context.Context, t title) facts {
 	f, ok := factOf[key]
 	factMu.Unlock()
 	if ok && time.Since(f.at) < 12*time.Hour {
-		return f
+		return f, true
 	}
 	type named struct {
 		Name string `json:"name"`
@@ -69,7 +70,7 @@ func (a *app) tmdbFacts(ctx context.Context, t title) facts {
 	}
 	q := url.Values{"append_to_response": {"watch/providers,external_ids"}}
 	if err := a.tmdb.get(ctx, "/"+kind+"/"+strconv.FormatInt(t.TMDB, 10), q, &res); err != nil {
-		return f // what was known before, if anything
+		return f, ok // what was known before, if anything
 	}
 	f = facts{IMDb: res.IMDb, at: time.Now()}
 	if f.IMDb == "" {
@@ -92,11 +93,12 @@ func (a *app) tmdbFacts(ctx context.Context, t title) facts {
 	}
 	factOf[key] = f
 	factMu.Unlock()
-	return f
+	return f, true
 }
 
-// trending says whether a title is on TMDB's trending list this week.
-func (a *app) trending(ctx context.Context, t title) bool {
+// trending says whether a title is on TMDB's trending list this week, and
+// whether that is known.
+func (a *app) trending(ctx context.Context, t title) (on, known bool) {
 	kind := "tv"
 	if t.Kind == "movie" {
 		kind = "movie"
@@ -120,7 +122,7 @@ func (a *app) trending(ctx context.Context, t title) bool {
 			factMu.Unlock()
 		}
 	}
-	return list[t.TMDB]
+	return list[t.TMDB], list != nil
 }
 
 var (
@@ -188,14 +190,20 @@ func (a *app) enrich(ctx context.Context, t title, q *quality) {
 	defer cancel()
 	imdb := t.IMDb
 	if wantFacts || ((wantAwards || wantTop) && imdb == "") {
-		f := a.tmdbFacts(ctx, t)
+		f, known := a.tmdbFacts(ctx, t)
+		if !known {
+			q.unsure = "TMDB"
+		}
 		q.Streaming, q.Network, q.Studio, q.Popular = f.Streaming, f.Network, f.Studio, f.Popular
 		if imdb == "" {
 			imdb = f.IMDb
 		}
 	}
 	if lay.Trending.On {
-		q.Trending = a.trending(ctx, t)
+		var known bool
+		if q.Trending, known = a.trending(ctx, t); !known {
+			q.unsure = "TMDB"
+		}
 	}
 	if wantAwards {
 		w := a.awards(ctx, imdb)

@@ -29,6 +29,9 @@ type quality struct {
 	// along with the rest; hubRead says the details could be read at all.
 	hubArt  []string
 	hubRead bool
+	// unsure names who didn't answer when asked about the title, "" when all
+	// did. Badges may then be missing here that the title should have.
+	unsure string
 
 	Resolution int      `json:"resolution,omitempty"` // lines: 2160, 1080...
 	HDR        []string `json:"hdr,omitempty"`

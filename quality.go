@@ -25,7 +25,19 @@ func (h *hub) qualityOf(ctx context.Context, t title) quality {
 	var scores quality
 	for i, p := range paths {
 		var raw any
-		if h.call(ctx, http.MethodGet, p, nil, &raw) == nil {
+		ask := func(ctx context.Context) error { return h.call(ctx, http.MethodGet, p, nil, &raw) }
+		var err error
+		if i == 0 {
+			c, cancel := context.WithTimeout(ctx, readTime)
+			err = ask(c)
+			cancel()
+		} else {
+			err = h.askEpisodes(ctx, ask)
+		}
+		if noAnswer(err) {
+			scores.unsure = "HolyArrs"
+		}
+		if err == nil {
 			collect(raw, &found)
 			if i == 0 {
 				readScores(raw, &scores)
@@ -45,7 +57,13 @@ func (h *hub) qualityOf(ctx context.Context, t title) quality {
 				Max    float64 `json:"max"`
 			} `json:"scores"`
 		}
-		if h.call(ctx, http.MethodGet, "/api/v1/extras/"+kind+"/"+strconv.FormatInt(t.TMDB, 10), nil, &extras) == nil {
+		c, cancel := context.WithTimeout(ctx, readTime)
+		err := h.call(c, http.MethodGet, "/api/v1/extras/"+kind+"/"+strconv.FormatInt(t.TMDB, 10), nil, &extras)
+		cancel()
+		if noAnswer(err) {
+			scores.unsure = "HolyArrs"
+		}
+		if err == nil {
 			for _, s := range extras.Scores {
 				if s.Value <= 0 || s.Max <= 0 {
 					continue
@@ -71,7 +89,7 @@ func (h *hub) qualityOf(ctx context.Context, t title) quality {
 	q := pick(found, kind == "movie")
 	q.IMDb, q.RT, q.Metacritic, q.Letterboxd, q.TMDB = scores.IMDb, scores.RT, scores.Metacritic, scores.Letterboxd, scores.TMDB
 	q.Audience, q.Trakt, q.Rating, q.Language = scores.Audience, scores.Trakt, scores.Rating, scores.Language
-	q.hubArt, q.hubRead = scores.hubArt, scores.hubRead
+	q.hubArt, q.hubRead, q.unsure = scores.hubArt, scores.hubRead, scores.unsure
 	// What the files say together.
 	for _, f := range found {
 		if f.Added.After(q.Added) {

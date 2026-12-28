@@ -45,6 +45,14 @@ func signature(file string, q quality, lay layout) string {
 
 var errNoPoster = errors.New("TMDB has no poster for this title")
 
+// unsureError is a title left as it is because who didn't answer: without
+// that its badges can't be known, and a poster drawn anyway could lose them.
+type unsureError struct{ who string }
+
+func (e *unsureError) Error() string {
+	return "left as it is for now: " + e.who + " didn't answer, so its badges can't be known; the next check looks again"
+}
+
 // draw puts one picture on a title. For a poster it works out the badges
 // first and, unless force is set, does nothing when the poster HolyArrs
 // already has is the same. It reports whether anything was sent.
@@ -63,6 +71,16 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		}
 		sig = signature(file, q, lay)
 	}
+	c := a.st.chosen(t.ID)
+	// A check never redraws a poster on a guess. One picked by hand is saved
+	// all the same, and so is a title's first: the next check completes them.
+	hold := art == "poster" && !force && tripOf(ctx) == nil && c.Poster == file
+	if q.unsure != "" {
+		if hold {
+			return false, &unsureError{q.unsure}
+		}
+		log.Printf("%s: %s didn't answer, so its new poster may be missing badges; the next check looks again", t.Name, q.unsure)
+	}
 	// Where the title is in Plex, when Plex is set up and has it: every copy
 	// (an HD and a 4K library, say) gets the picture.
 	var plexKeys []string
@@ -70,12 +88,19 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		plexKeys, _ = a.plex.findAll(ctx, t)
 	}
 	inPlex := len(plexKeys) > 0
-	c := a.st.chosen(t.ID)
 	// A title in Plex more than once gets the same picture on each copy (or
 	// the one picked for that version), with each copy's own file on its
 	// badges (4K on the 4K copy, 1080p on the HD one). plexWant says what
 	// Plex as a whole should then have.
-	copies, plexWant := a.copyPlan(ctx, t, art, plexKeys, q, lay, file, sig, c.PlexOwn)
+	copies, plexWant, known := a.copyPlan(ctx, t, art, plexKeys, q, lay, file, sig, c.PlexOwn)
+	// Plex didn't say what one of its copies is like: only Plex waits then.
+	plexLater := hold && !known
+	if plexLater {
+		if c.Adopt {
+			return false, &unsureError{"Plex"}
+		}
+		plexWant = c.PlexSig
+	}
 	// A poster brought over from the Postarr app is in Plex already: only
 	// HolyArrs needs it, and Plex's copy stays until something changes.
 	adopt := art == "poster" && !force && c.Adopt && c.Poster == file
@@ -122,7 +147,7 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		}
 	}
 	toHub := force || art != "poster" || c.Poster != file || c.Sig != sig || swapped
-	toPlex := inPlex && !adopt && (force || art != "poster" || c.Poster != file || c.PlexSig != plexWant || plexSwapped)
+	toPlex := inPlex && !adopt && !plexLater && (force || art != "poster" || c.Poster != file || c.PlexSig != plexWant || plexSwapped)
 	// The other media servers that have the title and not yet this picture.
 	var others []dest
 	for _, s := range a.serversOn() {
@@ -313,10 +338,11 @@ type copyPlan struct {
 // HolyArrs' quality but the copy's own file on its badges. It also gives
 // what Plex as a whole should have: sig for a title in Plex once (or whose
 // copies would all be the same), and every copy's signature otherwise, so a
-// copy whose file or picture changes is drawn again.
-func (a *app) copyPlan(ctx context.Context, t title, art string, keys []string, q quality, lay layout, file, sig string, own map[string]string) ([]copyPlan, string) {
+// copy whose file or picture changes is drawn again. The last answer is false
+// when Plex didn't say what one of the copies' files is like.
+func (a *app) copyPlan(ctx context.Context, t title, art string, keys []string, q quality, lay layout, file, sig string, own map[string]string) ([]copyPlan, string, bool) {
 	if art != "poster" || len(keys) < 2 {
-		return nil, sig
+		return nil, sig, true
 	}
 	mine := false
 	for _, key := range keys {
@@ -325,8 +351,9 @@ func (a *app) copyPlan(ctx context.Context, t title, art string, keys []string, 
 		}
 	}
 	if !lay.any() && !mine {
-		return nil, sig
+		return nil, sig, true
 	}
+	known := true
 	ctx, stop := within(ctx, askTime)
 	defer stop()
 	plan := make([]copyPlan, len(keys))
@@ -340,7 +367,8 @@ func (a *app) copyPlan(ctx context.Context, t title, art string, keys []string, 
 			f, err := a.plex.fileQuality(ctx, key, t.Kind == "movie")
 			switch {
 			case err != nil:
-				log.Printf("%s: could not read the file details of Plex item %s; it gets the title's best: %v", t.Name, key, err)
+				known = known && !plexSilent(err)
+				log.Printf("%s: could not read the file details of Plex item %s: %v", t.Name, key, err)
 			case f.Resolution > 0:
 				p.q.Resolution, p.q.HDR, p.q.Audio, p.q.Atmos = f.Resolution, f.HDR, f.Audio, f.Atmos
 			}
@@ -348,7 +376,7 @@ func (a *app) copyPlan(ctx context.Context, t title, art string, keys []string, 
 		p.sig = signature(p.file, p.q, lay)
 		plan[i], sigs[i] = p, p.sig
 	}
-	return plan, strings.Join(sigs, "+")
+	return plan, strings.Join(sigs, "+"), known
 }
 
 // grabEither gets a picture at its full size, or at a large fixed size when
@@ -453,6 +481,9 @@ func (a *app) quality(ctx context.Context, t title) quality {
 			if err == nil {
 				q.Resolution, q.HDR, q.Audio, q.Atmos = f.Resolution, f.HDR, f.Audio, f.Atmos
 			} else {
+				if plexSilent(err) {
+					q.unsure = "Plex"
+				}
 				log.Printf("%s: could not read its file quality from Plex: %v", t.Name, err)
 			}
 		}
@@ -462,7 +493,11 @@ func (a *app) quality(ctx context.Context, t title) quality {
 	if len(a.qcache) > 500 {
 		a.qcache = map[int64]qEntry{}
 	}
-	a.qcache[t.ID] = qEntry{q, time.Now()}
+	at := time.Now()
+	if q.unsure != "" {
+		at = at.Add(-100 * time.Second) // asked again in 20 seconds, not two minutes
+	}
+	a.qcache[t.ID] = qEntry{q, at}
 	a.mu.Unlock()
 	return q
 }
@@ -568,6 +603,9 @@ func (a *app) sendSeason(ctx context.Context, t title, n int, items map[string]s
 	var q quality
 	if lay.any() {
 		q = a.quality(ctx, t)
+	}
+	if q.unsure != "" && !force && (p.Sig != "" || len(p.Sent) > 0) {
+		return false, &unsureError{q.unsure} // see draw
 	}
 	sig := signature(p.File, q, lay)
 	plexKey := items[plexID]
@@ -925,6 +963,7 @@ func (a *app) sync(ctx context.Context, only map[int64]bool) {
 		a.state.Now = ""
 		a.mu.Unlock()
 	}()
+	left := map[string]int{} // titles left as they are, by who didn't answer
 	for _, t := range todo {
 		if ctx.Err() != nil {
 			return
@@ -945,7 +984,13 @@ func (a *app) sync(ctx context.Context, only map[int64]bool) {
 			a.state.Last = t.Name + ": " + err.Error()
 		}
 		a.mu.Unlock()
-		if errors.Is(err, errNoPoster) {
+		var un *unsureError
+		if errors.As(err, &un) {
+			// Said once; the count at the end covers the rest.
+			if left[un.who]++; left[un.who] == 1 {
+				log.Printf("%s: %v", t.Name, err)
+			}
+		} else if errors.Is(err, errNoPoster) {
 			log.Printf("%s: no poster found to use", t.Name)
 		} else if err != nil {
 			log.Printf("%s: %v", t.Name, err)
@@ -953,13 +998,18 @@ func (a *app) sync(ctx context.Context, only map[int64]bool) {
 		// HolyArrs allows a plugin about 600 calls a minute; a title takes
 		// three or four, so this keeps a long run well inside that.
 		pause := 500 * time.Millisecond
-		if err != nil {
+		if err != nil && un == nil {
 			pause = 3 * time.Second
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(pause):
+		}
+	}
+	for who, n := range left {
+		if n > 1 {
+			log.Printf("%d titles were left as they are because %s didn't answer; the next check looks again", n, who)
 		}
 	}
 	s := a.run()

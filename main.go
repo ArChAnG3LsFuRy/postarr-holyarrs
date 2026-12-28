@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const version = "1.0.3"
+const version = "1.0.4"
 
 func main() {
 	log.SetFlags(0)
@@ -79,7 +79,8 @@ func main() {
 	go app.schedule(ctx)
 	go app.listen(ctx)
 
-	// A few workers answer the page's file requests side by side.
+	// A few workers answer the page's file requests side by side. Only two
+	// wait for the next one at a time (see hub.idle).
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		wg.Add(1)

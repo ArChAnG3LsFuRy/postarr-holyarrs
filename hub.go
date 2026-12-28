@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,22 +25,65 @@ type hub struct {
 	base  string
 	token string
 	c     *http.Client
+
+	// HolyArrs lets a plugin have 8 calls open at once, and a call waiting
+	// for work is one of them. idle holds the waits for page requests to two;
+	// short counts the calls turned away for want of a place, and new waits
+	// hold back while there are any.
+	idle  chan struct{}
+	short atomic.Int32
+
+	// eps is about the lists of episodes (see askEpisodes).
+	eps struct {
+		sync.Mutex
+		wait  time.Duration
+		until time.Time
+	}
 }
+
+// How long things may take with HolyArrs; variables so the tests needn't wait.
+var (
+	busyTime = 30 * time.Second // trying again while HolyArrs has no place for a call
+	readTime = 30 * time.Second // reading one title's details
+	restTime = 5 * time.Minute  // leaving the lists of episodes alone after one hung
+)
 
 func newHub(base, token string) *hub {
 	return &hub{
 		base:  strings.TrimRight(base, "/"),
 		token: token,
 		// Long-polls wait for work, so the timeout is well past HolyArrs' own wait.
-		c: &http.Client{Timeout: 120 * time.Second},
+		c:    &http.Client{Timeout: 120 * time.Second},
+		idle: make(chan struct{}, 2),
 	}
 }
 
 var errNoWork = errors.New("no work")
 
-// call sends one request. body, when not nil, is sent as JSON; out, when not
-// nil, receives the decoded answer.
+// call is once, tried again for a while when HolyArrs has no place for it.
 func (h *hub) call(ctx context.Context, method, path string, body, out any) error {
+	err := h.once(ctx, method, path, body, out)
+	if hubStatus(err) != http.StatusTooManyRequests {
+		return err
+	}
+	h.short.Add(1)
+	defer h.short.Add(-1)
+	wait, end := 250*time.Millisecond, time.Now().Add(busyTime)
+	for hubStatus(err) == http.StatusTooManyRequests && time.Now().Add(wait).Before(end) {
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, 4*time.Second)
+		err = h.once(ctx, method, path, body, out)
+	}
+	return err
+}
+
+// once sends one request. body, when not nil, is sent as JSON; out, when not
+// nil, receives the decoded answer.
+func (h *hub) once(ctx context.Context, method, path string, body, out any) error {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -92,6 +137,46 @@ func hubStatus(err error) int {
 		return he.status
 	}
 	return 0
+}
+
+// noAnswer says whether a call failed in a way that says nothing about what
+// was asked: HolyArrs could not be reached, took too long or was too busy. A
+// plain no (such as "no such title") is an answer.
+func noAnswer(err error) bool {
+	if err == nil {
+		return false
+	}
+	st := hubStatus(err)
+	return st == 0 || st == http.StatusRequestTimeout || st == http.StatusTooManyRequests || st >= 500
+}
+
+var errResting = errors.New("HolyArrs did not answer for the last show's episodes, so it is not asked for now")
+
+// askEpisodes runs ask, which reads a show's episodes. HolyArrs looks at the
+// files for that, and when their folder is on a computer that can't be reached
+// it hangs, and goes on holding the call's place after the plugin has given
+// up. A few of those leave no place for anything else, so after one the lists
+// are left alone for a while, longer each time.
+func (h *hub) askEpisodes(ctx context.Context, ask func(context.Context) error) error {
+	h.eps.Lock()
+	resting := time.Now().Before(h.eps.until)
+	h.eps.Unlock()
+	if resting {
+		return errResting
+	}
+	c, cancel := context.WithTimeout(ctx, readTime)
+	defer cancel()
+	err := ask(c)
+	h.eps.Lock()
+	defer h.eps.Unlock()
+	switch {
+	case err == nil:
+		h.eps.wait = 0
+	case errors.Is(c.Err(), context.DeadlineExceeded) && hubStatus(err) == 0:
+		h.eps.wait = min(max(h.eps.wait*2, restTime), 6*restTime)
+		h.eps.until = time.Now().Add(h.eps.wait)
+	}
+	return err
 }
 
 func clip(s string, n int) string {
@@ -238,9 +323,26 @@ type job struct {
 	Payload json.RawMessage `json:"payload"`
 }
 
+// nextJob waits for the next piece of work on a hook.
 func (h *hub) nextJob(ctx context.Context, hook string) (job, error) {
 	var j job
-	err := h.call(ctx, http.MethodGet, "/api/v1/plugin-hooks/"+hook, nil, &j)
+	if hook == "pages" {
+		select {
+		case h.idle <- struct{}{}:
+			defer func() { <-h.idle }()
+		case <-ctx.Done():
+			return j, ctx.Err()
+		}
+	}
+	// A call that found no place goes first, but the page is not kept waiting long.
+	for end := time.Now().Add(5 * time.Second); h.short.Load() > 0 && time.Now().Before(end); {
+		select {
+		case <-ctx.Done():
+			return j, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	err := h.once(ctx, http.MethodGet, "/api/v1/plugin-hooks/"+hook, nil, &j)
 	return j, err
 }
 

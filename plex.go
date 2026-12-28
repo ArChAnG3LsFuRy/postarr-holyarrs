@@ -92,7 +92,11 @@ func (p *plex) do(ctx context.Context, method, path string, body []byte, ctype s
 	case resp.StatusCode == http.StatusForbidden:
 		return fmt.Errorf("Plex refused %s (403%s); if every call to Plex is refused, check that it is running. If it is, %s, or check the token is the server owner's", call, brief(raw), allowHint(p.base, "plex:32400"))
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
-		return fmt.Errorf("Plex answered %d to %s%s", resp.StatusCode, call, brief(raw))
+		err := fmt.Errorf("Plex answered %d to %s%s", resp.StatusCode, call, brief(raw))
+		if resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {
+			return plexAnswer{err}
+		}
+		return err
 	}
 	if b, ok := out.(*[]byte); ok {
 		*b = raw // a picture, as Plex sent it
@@ -106,10 +110,19 @@ func (p *plex) do(ctx context.Context, method, path string, body []byte, ctype s
 				first = raw[0]
 			}
 			log.Printf("Plex %s: answer of %d bytes (%s, starts %q) not understood: %v", path, len(raw), resp.Header.Get("Content-Type"), first, err)
-			return errors.New("could not read Plex's answer")
+			return plexAnswer{errors.New("could not read Plex's answer")}
 		}
 	}
 	return nil
+}
+
+// plexAnswer is an error that asking again won't change, such as Plex not
+// having an item, unlike one from Plex being off, too slow or out of reach.
+type plexAnswer struct{ error }
+
+func plexSilent(err error) bool {
+	var ans plexAnswer
+	return err != nil && !errors.As(err, &ans)
 }
 
 type plexItem struct {
