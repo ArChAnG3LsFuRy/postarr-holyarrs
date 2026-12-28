@@ -63,78 +63,168 @@ func (a *app) serversOn() []server {
 // missing from it to be taken as not there.
 const justRead = 10 * time.Second
 
-// lookAgain is for a picture picked by hand. The media servers' lists of
-// titles are kept for a quarter of an hour, so a title added since the last
-// look is not in them yet: a server whose list doesn't have the title is
-// asked for a new list before the picture is sent.
-func (a *app) lookAgain(ctx context.Context, t title) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	again := func(name string, find func(context.Context, title) (string, error), recheck func(context.Context) error) {
-		if item, err := find(ctx, t); err != nil || item != "" {
-			return
-		}
-		if err := recheck(ctx); err != nil {
-			log.Printf("%s: not in %s's list, and a new list could not be read: %v", t.Name, name, err)
-		}
+// How long a picture picked on a page waits for the media servers. One that
+// takes the call but never answers must not use up the time the others, and
+// HolyArrs itself, need. (Variables, so a test need not wait as long.)
+var (
+	saveTime = 2 * time.Minute  // the whole save; the page asks for a little longer
+	listTime = 30 * time.Second // reading their lists of titles, all at once
+	askTime  = 10 * time.Second // a question about one title
+	sendTime = 40 * time.Second // giving one of them a picture
+)
+
+// Why a media server did not get a picture, in words for the page.
+const (
+	whySilent = "it could not be asked. Check that it is running; the Automatic page says more"
+	whyLate   = "it did not answer in time. Check that it is running well"
+	whyAbsent = "it doesn't have this title yet"
+	whySeason = "it doesn't have this season yet"
+	whyFailed = "it did not take the picture. Check that it is running"
+	whyMade   = "the picture could not be made ready for it"
+)
+
+// trip follows one picture picked on a page to the media servers. It travels
+// in the context of the save; the regular checks have none, and all of its
+// methods do nothing then.
+type trip struct {
+	mu   sync.Mutex
+	down map[string]error  // server id -> why it can't be asked; it is left alone for the rest of the save
+	why  map[string]string // server id -> why it did not get the picture
+}
+
+type tripKey struct{}
+
+func withTrip(ctx context.Context, r *trip) context.Context {
+	return context.WithValue(ctx, tripKey{}, r)
+}
+
+func tripOf(ctx context.Context) *trip {
+	r, _ := ctx.Value(tripKey{}).(*trip)
+	return r
+}
+
+// fail notes why a server did not get the picture; the first reason stays.
+func (r *trip) fail(id, why string) {
+	if r == nil {
+		return
 	}
-	if a.plex.on() {
-		again("Plex", a.plex.find, a.plex.recheck)
-	}
-	for _, s := range a.serversOn() {
-		again(s.label(), s.find, s.recheck)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.why[id] == "" {
+		if r.why == nil {
+			r.why = map[string]string{}
+		}
+		r.why[id] = why
 	}
 }
 
-// missed says, in words for the page, which media servers did not get the
-// poster or background just picked for a title, and why. It is empty when
-// all of them did.
-func (a *app) missed(ctx context.Context, t title, art string) string {
-	if art != "poster" && art != "backdrop" {
+// leave has a server that can't be asked left alone from here on.
+func (r *trip) leave(id string, err error) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.down == nil {
+		r.down = map[string]error{}
+	}
+	r.down[id] = err
+}
+
+// left gives the reason a server is left alone, or nil when it isn't.
+func (r *trip) left(id string) error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.down[id]
+}
+
+func (r *trip) reason(id string) string {
+	if r == nil {
 		return ""
 	}
-	// The lists are there already unless a server is off; the page is waiting.
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.why[id]
+}
+
+// within limits a call to a media server while a picked picture is on its
+// way. The regular checks are in no hurry and keep the usual limits.
+func within(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if tripOf(ctx) == nil {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
+}
+
+// orLate is why, unless the call failed because its time was up.
+func orLate(ctx context.Context, why string) string {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return whyLate
+	}
+	return why
+}
+
+// lookAgain is for a picture picked by hand. The media servers' lists of
+// titles are kept for a quarter of an hour, so a title added since the last
+// look is not in them yet: a server whose list doesn't have the title is
+// asked for a new list before the picture is sent. All are asked at once,
+// and one that can't answer is left alone for the rest of the save.
+func (a *app) lookAgain(ctx context.Context, t title, art string) {
+	r := tripOf(ctx)
+	ctx, cancel := context.WithTimeout(ctx, listTime)
 	defer cancel()
-	const (
-		silent = "it could not be asked. Check that it is running; the Automatic page says more"
-		absent = "it doesn't have this title yet"
-		failed = "it did not take the picture. Check that it is running"
-	)
-	c := a.st.chosen(t.ID)
-	var out []string
-	add := func(name, why string) { out = append(out, "Not sent to "+name+": "+why+".") }
+	var wg sync.WaitGroup
+	again := func(id, name string, find func(context.Context, title) (string, error), recheck func(context.Context) error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			item, err := find(ctx, t)
+			if err == nil && item == "" {
+				if err = recheck(ctx); err == nil {
+					item, err = find(ctx, t)
+				}
+			}
+			switch {
+			case err != nil:
+				log.Printf("%s: %s could not be asked for its titles, so it is left out this time: %v", t.Name, name, err)
+				r.fail(id, orLate(ctx, whySilent))
+				r.leave(id, err)
+			case item == "":
+				r.fail(id, whyAbsent)
+			}
+		}()
+	}
+	if a.plex.on() {
+		again(plexID, "Plex", a.plex.find, a.plex.recheck)
+	}
+	if _, ok := versionOf(art); !ok { // a version's poster is for Plex only
+		for _, s := range a.serversOn() {
+			again(s.id(), s.label(), s.find, s.recheck)
+		}
+	}
+	wg.Wait()
+}
+
+// missed says, in words for the page, which media servers did not get the
+// picture just picked, and why. It is empty when all of them did.
+func (a *app) missed(r *trip, art string) string {
+	if _, ok := versionOf(art); ok {
+		return "" // for Plex only, and a failure there is the save's own
+	}
 	// The regular checks send what is missing, but only run in automatic
 	// mode, and they don't send backgrounds to Plex.
 	later := a.st.auto()
-	if a.plex.on() {
-		item, err := a.plex.find(ctx, t)
-		n := len(out)
-		switch {
-		case err != nil:
-			add("Plex", silent)
-		case item == "":
-			add("Plex", absent)
-		case art == "poster" && c.PlexSig == "":
-			add("Plex", failed)
-		}
-		if len(out) > n && art == "backdrop" {
-			later = false
-		}
+	var out []string
+	if why := r.reason(plexID); why != "" {
+		out = append(out, "Not sent to Plex: "+why+".")
+		later = later && art != "backdrop"
 	}
 	for _, s := range a.serversOn() {
-		item, err := s.find(ctx, t)
-		has := c.Sig != "" && c.Sent[s.id()] == c.Sig
-		if art == "backdrop" {
-			has = c.BackSent[s.id()] == c.Backdrop
-		}
-		switch {
-		case err != nil:
-			add(s.label(), silent)
-		case item == "":
-			add(s.label(), absent)
-		case !has:
-			add(s.label(), failed)
+		if why := r.reason(s.id()); why != "" {
+			out = append(out, "Not sent to "+s.label()+": "+why+".")
 		}
 	}
 	if len(out) == 0 {
@@ -187,12 +277,33 @@ func newMB(kind, name, base, key string) *mbServer {
 // allowHint says where in HolyArrs the owner lets this plugin reach a server
 // on their own network, and what to type there: the name and port from the
 // address in the settings, or the example when that address can't be used.
+// HolyArrs takes a name without a dot (a Docker container's) only with its
+// port, and never localhost, which would be the plugin's own container.
 func allowHint(base, example string) string {
-	what := example
-	if u, err := url.Parse(base); err == nil && u.Host != "" && net.ParseIP(u.Hostname()) == nil {
-		what = u.Host
+	what, also := example, ""
+	if u, err := url.Parse(base); err == nil && u.Hostname() != "" && net.ParseIP(u.Hostname()) == nil {
+		h, port := strings.ToLower(strings.TrimSuffix(u.Hostname(), ".")), u.Port()
+		local := h == "localhost" || strings.HasSuffix(h, ".localhost")
+		if local {
+			h = "host.docker.internal"
+		}
+		if port == "" && (local || !strings.Contains(h, ".")) {
+			_, port, _ = net.SplitHostPort(example)
+			if u.Scheme == "https" && !local {
+				port = "443" // where that address leads
+			} else {
+				also = ". The address in the settings has no port, so change it to " + u.Scheme + "://" + h + ":" + port + " too"
+			}
+		}
+		what = h
+		if port != "" {
+			what += ":" + port
+		}
+		if local {
+			also = ". HolyArrs never lets a plugin reach localhost, so change the address in the settings to " + u.Scheme + "://" + what + " too"
+		}
 	}
-	return "type " + what + " (the name and port, without http://) under Also allow your own server: in HolyArrs open System > Add-ons, Postarr, Your choices, then select Save"
+	return "type " + what + " (the name and port, without http://) under Also allow your own server: in HolyArrs open System > Add-ons, Postarr, Your choices (on the Choices tab), then select Save" + also
 }
 
 func (m *mbServer) id() string    { return m.kind }
@@ -327,6 +438,9 @@ func (m *mbServer) recheck(ctx context.Context) error {
 // there is one an old list is used as it is and a new one is read behind the
 // scenes, so a page never waits for a big library.
 func (m *mbServer) ready(ctx context.Context) error {
+	if err := tripOf(ctx).left(m.id()); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	have := m.index != nil
 	stale := time.Since(m.read) >= 15*time.Minute

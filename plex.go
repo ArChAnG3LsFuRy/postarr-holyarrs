@@ -265,6 +265,9 @@ func (p *plex) recheck(ctx context.Context) error {
 // whole of a big Plex library takes longer than a page may, so once there is
 // a list an old one is used as it is and a new one is read behind the scenes.
 func (p *plex) ready(ctx context.Context) error {
+	if err := tripOf(ctx).left(plexID); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	have := p.index != nil
 	stale := time.Since(p.read) >= 15*time.Minute

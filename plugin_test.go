@@ -1655,6 +1655,14 @@ func TestAllowHint(t *testing.T) {
 		{"http://jellyfin:8096", "jellyfin:8096", "type jellyfin:8096 ("},
 		{"http://192.168.1.10:8097", "emby:8096", "type emby:8096 ("}, // numbers are never allowed: the example instead
 		{"", "plex:32400", "type plex:32400 ("},
+		{"http://nas.local", "plex:32400", "type nas.local ("}, // a name with a dot may go without a port
+		{"http://plex", "plex:32400", "type plex:32400 ("},     // one without needs its port, in both places
+		{"http://Plex.", "plex:32400", "change it to http://plex:32400 too"},
+		{"https://plex", "plex:32400", "type plex:443 ("},                             // where that address leads
+		{"http://localhost:32401", "plex:32400", "type host.docker.internal:32401 ("}, // never allowed
+		{"http://localhost:32401", "plex:32400", "change the address in the settings to http://host.docker.internal:32401 too"},
+		{"http://localhost", "jellyfin:8096", "type host.docker.internal:8096 ("},
+		{"http://user:pw@plex.lan:32400/x", "plex:32400", "type plex.lan:32400 ("},
 	} {
 		h := allowHint(c.base, c.example)
 		if !strings.Contains(h, c.want) || !strings.Contains(h, "without http://") || !strings.Contains(h, "System > Add-ons, Postarr, Your choices") {
@@ -1788,5 +1796,207 @@ func TestPickForNewArrival(t *testing.T) {
 	}
 	if err := a.plex.do(ctx, http.MethodPost, "/x", nil, "", nil); err == nil || !strings.Contains(err.Error(), "check that it is running") {
 		t.Fatalf("a refusal should mention a server that is off: %v", err)
+	}
+}
+
+// slowServer takes every call and, while hang says so, never answers.
+func slowServer(t *testing.T, hang func(*http.Request) bool, answer http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	stop := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if hang(r) {
+			select {
+			case <-stop:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		answer(w, r)
+	}))
+	t.Cleanup(func() { close(stop); srv.Close() })
+	return srv
+}
+
+// A media server that takes the call but never answers, or that refuses, does
+// not keep a picked picture from HolyArrs or from the other servers, and the
+// page names each one that went without, with the right reason.
+func TestPickWithTroubledServers(t *testing.T) {
+	was := [4]time.Duration{listTime, askTime, sendTime, saveTime}
+	listTime, askTime, sendTime, saveTime = 400*time.Millisecond, 300*time.Millisecond, 400*time.Millisecond, 5*time.Second
+	defer func() { listTime, askTime, sendTime, saveTime = was[0], was[1], was[2], was[3] }()
+
+	var mu sync.Mutex
+	toHub := 0
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/titles/1" && r.Method == "GET":
+			_, _ = io.WriteString(w, `{"id":1,"kind":"movie","name":"Film","ids":{"tmdb":603}}`)
+		case r.URL.Path == "/api/v1/titles/2" && r.Method == "GET":
+			_, _ = io.WriteString(w, `{"id":2,"kind":"show","name":"Show","ids":{"tmdb":603}}`)
+		case r.URL.Path == "/api/v1/titles/3" && r.Method == "GET":
+			_, _ = io.WriteString(w, `{"id":3,"kind":"movie","name":"New","ids":{"tmdb":999}}`)
+		default:
+			if r.Method != "GET" {
+				mu.Lock()
+				toHub++
+				mu.Unlock()
+			}
+			_, _ = io.WriteString(w, `{}`)
+		}
+	}))
+	defer hubSrv.Close()
+
+	// mode is how Plex behaves: "" well, "off" silent to everything,
+	// "stuck" silent to pictures, "refuse" refusing pictures.
+	mode := ""
+	is := func(m string) bool { mu.Lock(); defer mu.Unlock(); return mode == m }
+	set := func(m string) { mu.Lock(); mode = m; mu.Unlock() }
+	var toPlex, toEmby []string
+	plexSrv := slowServer(t, func(r *http.Request) bool { return is("off") || is("stuck") && r.Method == "POST" },
+		func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/library/sections":
+				_, _ = io.WriteString(w, `{"MediaContainer":{"Directory":[{"key":"1","type":"movie"},{"key":"2","type":"show"}]}}`)
+			case r.URL.Path == "/library/sections/1/all":
+				_, _ = io.WriteString(w, `{"MediaContainer":{"Metadata":[{"ratingKey":"10","type":"movie","Guid":[{"id":"tmdb://603"}]}]}}`)
+			case r.URL.Path == "/library/sections/2/all":
+				_, _ = io.WriteString(w, `{"MediaContainer":{"Metadata":[{"ratingKey":"20","type":"show","Guid":[{"id":"tmdb://603"}]}]}}`)
+			case r.URL.Path == "/library/metadata/20/children":
+				_, _ = io.WriteString(w, `{"MediaContainer":{"Metadata":[{"ratingKey":"21","type":"season","index":1},{"ratingKey":"22","type":"season","index":2}]}}`)
+			case r.Method == "POST" && is("refuse"):
+				w.WriteHeader(403)
+			case r.Method == "POST":
+				mu.Lock()
+				toPlex = append(toPlex, r.URL.Path)
+				mu.Unlock()
+			default:
+				w.WriteHeader(404)
+			}
+		})
+	silent := slowServer(t, func(*http.Request) bool { return true }, nil)
+	embySrv := fakeMB("emby", &toEmby)
+	defer embySrv.Close()
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 600, 900)), nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	// fresh is Postarr just started: no list of any server's titles yet.
+	fresh := func(jelly bool) *app {
+		dir := t.TempDir()
+		emby := newEmby(embySrv.URL, "key")
+		emby.bad = ""
+		a := &app{tmdb: newTMDB("k", ""), jobs: map[string]*applyJob{}, st: openStore(dir), data: dir, hub: newHub(hubSrv.URL, "x"), ctx: ctx,
+			pending: map[int64]bool{}, qcache: map[int64]qEntry{}, plex: newPlex(plexSrv.URL, "tok"), more: newExtra("", ""), servers: []server{emby}}
+		if jelly {
+			j := newJellyfin(silent.URL, "key")
+			j.bad = ""
+			a.servers = []server{j, emby} // the silent one is asked first
+		}
+		a.plex.bad = ""
+		a.tmdb.c = &http.Client{Transport: fakePictures{buf.Bytes()}}
+		a.st.setLayout(layout{})
+		mu.Lock()
+		toHub, toPlex, toEmby = 0, nil, nil
+		mu.Unlock()
+		return a
+	}
+	pick := func(a *app, id int64, art string) *applyJob {
+		t.Helper()
+		start := time.Now()
+		_, st := a.startJob(id, art, "picture123.jpg", false)
+		<-st.done
+		if d := time.Since(start); d > 4*time.Second {
+			t.Errorf("%d %s took %v", id, art, d)
+		}
+		return st
+	}
+	const again = " Pick it again later to send it."
+
+	// Two servers silent from the start: both are given up on together, and
+	// HolyArrs and Emby have the poster.
+	a := fresh(true)
+	set("off")
+	st := pick(a, 1, "poster")
+	if st.err != nil || toHub != 1 || len(toEmby) != 1 {
+		t.Fatalf("silent servers: err %v, HolyArrs %d, Emby %v", st.err, toHub, toEmby)
+	}
+	if want := "Not sent to Plex: " + whyLate + ". Not sent to Jellyfin: " + whyLate + "." + again; st.missed != want {
+		t.Fatalf("silent servers: missed %q", st.missed)
+	}
+	// The page after it doesn't wait for them once more.
+	start := time.Now()
+	if v := a.after(ctx, st, st.File, ""); v["missed"] != st.missed || time.Since(start) > 2*time.Second {
+		t.Fatalf("the page took %v, missed %v", time.Since(start), v["missed"])
+	}
+
+	// Plex goes silent once its titles are known.
+	a = fresh(false)
+	set("")
+	if err := a.plex.load(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	set("stuck")
+	st = pick(a, 1, "poster")
+	if st.err != nil || toHub != 1 || len(toEmby) != 1 || st.missed != "Not sent to Plex: "+whyLate+"."+again {
+		t.Fatalf("stuck: err %v, HolyArrs %d, Emby %v, missed %q", st.err, toHub, toEmby, st.missed)
+	}
+	// It is off by the time a title not on its list is picked for: that is
+	// the reason, not that it doesn't have the title.
+	a.plex.mu.Lock()
+	a.plex.read = time.Now().Add(-time.Minute)
+	a.plex.mu.Unlock()
+	set("off")
+	if st = pick(a, 3, "poster"); st.err != nil || !strings.HasPrefix(st.missed, "Not sent to Plex: "+whyLate) || !strings.Contains(st.missed, "Not sent to Emby: "+whyAbsent) {
+		t.Fatalf("off, title not listed: %v %q", st.err, st.missed)
+	}
+
+	// Plex refuses a background.
+	a = fresh(false)
+	set("refuse")
+	if st = pick(a, 1, "backdrop"); st.err != nil || len(toEmby) == 0 || st.missed != "Not sent to Plex: "+whyFailed+"."+again {
+		t.Fatalf("background: err %v, Emby %v, missed %q", st.err, toEmby, st.missed)
+	}
+
+	// Plex refuses a season poster: Emby has it, and it still counts as saved.
+	a = fresh(false)
+	st = pick(a, 2, "s1")
+	if st.err != nil || len(toEmby) != 1 || st.missed != "Not sent to Plex: "+whyFailed+"."+again {
+		t.Fatalf("season: err %v, Emby %v, missed %q", st.err, toEmby, st.missed)
+	}
+	if v := a.after(ctx, st, st.File, ""); v["missed"] != st.missed {
+		t.Fatalf("season page: %v", v["missed"])
+	}
+	// The next check sends it to Plex, and only there.
+	set("")
+	if n, err := a.syncSeasons(ctx, title{ID: 2, Kind: "show", Name: "Show", TMDB: 603}, false); err != nil || n != 1 || len(toPlex) != 1 || len(toEmby) != 1 {
+		t.Fatalf("next check: %d %v, Plex %v, Emby %v", n, err, toPlex, toEmby)
+	}
+	// Emby hasn't got season 2, and nobody has season 9.
+	if st = pick(a, 2, "s2"); st.err != nil || st.missed != "Not sent to Emby: "+whySeason+"."+again {
+		t.Fatalf("season 2: %v %q", st.err, st.missed)
+	}
+	if st = pick(a, 2, "s9"); st.err == nil {
+		t.Fatal("a season nobody has was saved")
+	}
+	// Plex refusing is still an error for the regular checks, but Emby is served.
+	a = fresh(false)
+	set("refuse")
+	a.st.setSeason(2, 1, seasonPick{File: "picture123.jpg", Hand: true})
+	if n, err := a.syncSeasons(ctx, title{ID: 2, Kind: "show", Name: "Show", TMDB: 603}, false); err == nil || n != 1 || len(toEmby) != 1 {
+		t.Fatalf("check with Plex refusing: %d %v, Emby %v", n, err, toEmby)
+	}
+
+	// All well: nothing to report.
+	a = fresh(false)
+	set("")
+	for _, art := range []string{"poster", "backdrop"} {
+		if st = pick(a, 1, art); st.err != nil || st.missed != "" {
+			t.Fatalf("%s: %v %q", art, st.err, st.missed)
+		}
+	}
+	if st = pick(a, 2, "s1"); st.err != nil || st.missed != "" {
+		t.Fatalf("season: %v %q", st.err, st.missed)
 	}
 }

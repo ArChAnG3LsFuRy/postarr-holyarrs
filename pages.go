@@ -639,6 +639,7 @@ type applyJob struct {
 	File    string
 	done    chan struct{}
 	err     error
+	trip    *trip
 	missed  string // the media servers that did not get it, in words
 }
 
@@ -647,7 +648,7 @@ func (a *app) startJob(titleID int64, art, file string, auto bool) (string, *app
 	a.seq++
 	key := strconv.Itoa(a.seq)
 	// The page knows a picture by its short name; file is what it is fetched by.
-	st := &applyJob{TitleID: titleID, Art: art, File: picID(file), done: make(chan struct{})}
+	st := &applyJob{TitleID: titleID, Art: art, File: picID(file), done: make(chan struct{}), trip: &trip{}}
 	a.jobs[key] = st
 	// Old jobs are dropped so the list can't grow for ever.
 	if old := strconv.Itoa(a.seq - 200); a.jobs[old] != nil {
@@ -655,11 +656,11 @@ func (a *app) startJob(titleID int64, art, file string, auto bool) (string, *app
 	}
 	a.mu.Unlock()
 	go func() {
-		ctx, cancel := context.WithTimeout(a.ctx, 90*time.Second)
+		ctx, cancel := context.WithTimeout(withTrip(a.ctx, st.trip), saveTime)
 		defer cancel()
 		t, err := a.hub.one(ctx, titleID)
 		if err == nil {
-			a.lookAgain(ctx, t)
+			a.lookAgain(ctx, t, art)
 			if n, ok := seasonOf(art); ok {
 				err = a.drawSeason(ctx, t, n, file, auto)
 			} else if v, ok := versionOf(art); ok {
@@ -669,7 +670,7 @@ func (a *app) startJob(titleID int64, art, file string, auto bool) (string, *app
 			}
 		}
 		if err == nil {
-			st.missed = a.missed(ctx, t, art)
+			st.missed = a.missed(st.trip, art)
 		}
 		if err != nil {
 			log.Printf("title %d: could not save the %s: %v", titleID, art, err)
@@ -798,7 +799,8 @@ func (a *app) after(ctx context.Context, st *applyJob, saved, problem string) ma
 	if st.Coll != "" {
 		return a.collView(ctx, st.Coll, st.Art, saved, problem, 0)
 	}
-	v := a.pickView(ctx, st.TitleID, st.Art, saved, problem, 0)
+	// A media server that could not be asked isn't waited for again here.
+	v := a.pickView(withTrip(ctx, st.trip), st.TitleID, st.Art, saved, problem, 0)
 	if _, ok := versionOf(st.Art); ok && saved == "" && problem == "" {
 		v["reset"] = true // a version given back the title's poster
 	}

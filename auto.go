@@ -203,6 +203,7 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 					if b == nil {
 						if b, err = a.grabEither(ctx, p.file, small); err != nil {
 							log.Printf("%s: the poster for Plex item %s could not be fetched: %v", t.Name, key, err)
+							tripOf(ctx).fail(plexID, whyMade)
 							plexSig = ""
 							continue
 						}
@@ -210,14 +211,22 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 					}
 					if forPlex, err = addBadges(b, p.q, lay, art == "poster"); err != nil {
 						log.Printf("%s: the %s for Plex item %s could not be drawn: %v", t.Name, art, key, err)
+						tripOf(ctx).fail(plexID, whyMade)
 						plexSig = ""
 						continue
 					}
 				}
-				mark, err := a.plex.upload(ctx, key, art, forPlex)
+				sc, stop := within(ctx, sendTime)
+				mark, err := a.plex.upload(sc, key, art, forPlex)
+				why := orLate(sc, whyFailed)
+				stop()
 				if err != nil {
 					log.Printf("%s: the %s could not be sent to Plex (item %s): %v", t.Name, art, key, err)
+					tripOf(ctx).fail(plexID, why)
 					plexSig = ""
+					if why == whyLate {
+						break // the other copies would only keep the page waiting
+					}
 					continue
 				}
 				marks[i], sentAny = mark, true
@@ -239,8 +248,13 @@ func (a *app) draw(ctx context.Context, t title, art, file string, auto, force b
 		// The other servers come last and, like Plex, never undo what went
 		// before: one that could not be reached is tried again at the next check.
 		for _, d := range others {
-			if err := d.s.upload(ctx, d.item, art, pic); err != nil {
+			sc, stop := within(ctx, sendTime)
+			err := d.s.upload(sc, d.item, art, pic)
+			why := orLate(sc, whyFailed)
+			stop()
+			if err != nil {
 				log.Printf("%s: the %s could not be sent to %s: %v", t.Name, art, d.s.label(), err)
+				tripOf(ctx).fail(d.s.id(), why)
 				continue
 			}
 			if art == "poster" {
@@ -313,6 +327,8 @@ func (a *app) copyPlan(ctx context.Context, t title, art string, keys []string, 
 	if !lay.any() && !mine {
 		return nil, sig
 	}
+	ctx, stop := within(ctx, askTime)
+	defer stop()
 	plan := make([]copyPlan, len(keys))
 	sigs := make([]string, len(keys))
 	for i, key := range keys {
@@ -431,7 +447,10 @@ func (a *app) quality(ctx context.Context, t title) quality {
 	// says what it is like, so the poster there carries the right badges.
 	if q.Resolution == 0 && q.Audio == "" && a.plex.on() {
 		if key, _ := a.plex.find(ctx, t); key != "" {
-			if f, err := a.plex.fileQuality(ctx, key, t.Kind == "movie"); err == nil {
+			pc, stop := within(ctx, askTime)
+			f, err := a.plex.fileQuality(pc, key, t.Kind == "movie")
+			stop()
+			if err == nil {
 				q.Resolution, q.HDR, q.Audio, q.Atmos = f.Resolution, f.HDR, f.Audio, f.Atmos
 			} else {
 				log.Printf("%s: could not read its file quality from Plex: %v", t.Name, err)
@@ -500,7 +519,11 @@ func (a *app) seasonItems(ctx context.Context, t title) (map[int]map[string]stri
 		show, err := a.plex.find(ctx, t)
 		var ss map[int]string
 		if err == nil && show != "" {
-			ss, err = a.plex.seasons(ctx, show)
+			sc, stop := within(ctx, askTime)
+			if ss, err = a.plex.seasons(sc, show); err != nil {
+				tripOf(ctx).fail(plexID, orLate(sc, whySilent))
+			}
+			stop()
 		}
 		if err != nil {
 			first = err
@@ -513,7 +536,11 @@ func (a *app) seasonItems(ctx context.Context, t title) (map[int]map[string]stri
 		show, err := s.find(ctx, t)
 		var ss map[int]string
 		if err == nil && show != "" {
-			ss, err = s.seasons(ctx, show)
+			sc, stop := within(ctx, askTime)
+			if ss, err = s.seasons(sc, show); err != nil {
+				tripOf(ctx).fail(s.id(), orLate(sc, whySilent))
+			}
+			stop()
 		}
 		if err != nil {
 			if first == nil {
@@ -534,6 +561,8 @@ func (a *app) seasonItems(ctx context.Context, t title) (map[int]map[string]stri
 // sendSeason draws one season's poster with the show's badges and gives it
 // to each media server that has the season (items: server id -> item). It
 // does nothing for a server that already has exactly this, unless forced.
+// A problem with Plex doesn't keep it from the others, so it can be sent and
+// give an error at once.
 func (a *app) sendSeason(ctx context.Context, t title, n int, items map[string]string, p seasonPick, force bool) (bool, error) {
 	lay := a.st.layout()
 	var q quality
@@ -570,16 +599,26 @@ func (a *app) sendSeason(ctx context.Context, t title, n int, items map[string]s
 		return false, fmt.Errorf("season %d: %w", n, err)
 	}
 	sent := false
+	var plexErr error
 	if toPlex {
-		if _, err := a.plex.upload(ctx, plexKey, "poster", pic); err != nil {
-			return false, fmt.Errorf("season %d: %w", n, err)
+		sc, stop := within(ctx, sendTime)
+		if _, err := a.plex.upload(sc, plexKey, "poster", pic); err != nil {
+			plexErr = fmt.Errorf("season %d: %w", n, err)
+			tripOf(ctx).fail(plexID, orLate(sc, whyFailed))
+		} else {
+			p.Sig, p.Adopt = sig, false
+			sent = true
 		}
-		p.Sig, p.Adopt = sig, false
-		sent = true
+		stop()
 	}
 	for _, d := range others {
-		if err := d.s.upload(ctx, d.item, "poster", pic); err != nil {
+		sc, stop := within(ctx, sendTime)
+		err := d.s.upload(sc, d.item, "poster", pic)
+		why := orLate(sc, whyFailed)
+		stop()
+		if err != nil {
 			log.Printf("%s: the season %d poster could not be sent to %s: %v", t.Name, n, d.s.label(), err)
+			tripOf(ctx).fail(d.s.id(), why)
 			continue
 		}
 		// A new map each time: the old one is shared with the store.
@@ -595,7 +634,7 @@ func (a *app) sendSeason(ctx context.Context, t title, n int, items map[string]s
 	if sent {
 		a.st.setSeason(t.ID, n, p)
 	}
-	return sent, nil
+	return sent, plexErr
 }
 
 // drawSeason saves one season poster the owner (or, with auto, Postarr) chose.
@@ -606,9 +645,22 @@ func (a *app) drawSeason(ctx context.Context, t title, n int, file string, auto 
 	}
 	items := seasons[n]
 	if len(items) == 0 {
-		return errors.New("no media server has that season of this show")
+		return errors.New("no media server that could be asked has that season of this show")
+	}
+	r := tripOf(ctx)
+	if a.plex.on() && items[plexID] == "" {
+		r.fail(plexID, whySeason)
+	}
+	for _, s := range a.serversOn() {
+		if items[s.id()] == "" {
+			r.fail(s.id(), whySeason)
+		}
 	}
 	sent, err := a.sendSeason(ctx, t, n, items, seasonPick{File: file, Hand: !auto, Pref: a.seasonPref()}, true)
+	if sent && err != nil {
+		log.Printf("%s: %v", t.Name, err) // some have it; the page names the one that doesn't
+		err = nil
+	}
 	if err == nil && !sent {
 		err = fmt.Errorf("season %d: the poster could not be sent to any media server", n)
 	}
@@ -654,11 +706,11 @@ func (a *app) syncSeasons(ctx context.Context, t title, pick bool) (int, error) 
 			continue
 		}
 		sent, err := a.sendSeason(ctx, t, n, key, p, false)
-		if err != nil {
-			return done, err
-		}
 		if sent {
 			done++
+		}
+		if err != nil {
+			return done, err
 		}
 	}
 	if done > 0 {
