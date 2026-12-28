@@ -2009,6 +2009,47 @@ func TestPickWithTroubledServers(t *testing.T) {
 	if st = pick(a, 2, "s1"); st.err != nil || st.missed != "" {
 		t.Fatalf("season: %v %q", st.err, st.missed)
 	}
+
+	// Two servers go silent while a season poster is saved: Emby has it, and
+	// the page after it, like the season's page opened afresh, still lists
+	// the seasons and pictures.
+	a = fresh(true)
+	if err := a.plex.load(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	set("off")
+	a.tmdb.c = &http.Client{Transport: listedPictures{fakePictures{buf.Bytes()}}}
+	st = pick(a, 2, "s1")
+	if st.err != nil || len(toEmby) != 1 || !strings.Contains(st.missed, "Not sent to Plex: "+whyLate) {
+		t.Fatalf("season, silent servers: err %v, Emby %v, missed %q", st.err, toEmby, st.missed)
+	}
+	askTime = 10 * time.Second // as it really is: longer than a page waits
+	for name, page := range map[string]func() map[string]any{
+		"after the save": func() map[string]any { return a.after(ctx, st, st.File, "") },
+		"opened afresh":  func() map[string]any { return a.pickView(ctx, 2, "s1", "", "", 0) },
+	} {
+		start := time.Now()
+		v := page()
+		raw, _ := json.Marshal(v["candidates"])
+		pics := strings.Count(string(raw), `"file":`)
+		if v["error"] != nil || fmt.Sprint(v["seasons"]) != "[0 1]" || pics != 1 {
+			t.Errorf("season page %s: error %v, seasons %v, %d pictures", name, v["error"], v["seasons"], pics)
+		}
+		if d := time.Since(start); d > 6*time.Second {
+			t.Errorf("season page %s took %v", name, d)
+		}
+	}
+}
+
+// listedPictures is TMDB with one picture listed for everything.
+type listedPictures struct{ fakePictures }
+
+func (l listedPictures) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !strings.HasSuffix(r.URL.Path, "/images") {
+		return l.fakePictures.RoundTrip(r)
+	}
+	return &http.Response{StatusCode: 200, Header: http.Header{}, Request: r,
+		Body: io.NopCloser(strings.NewReader(`{"posters":[{"file_path":"/picture123.jpg","width":2000,"height":3000}]}`))}, nil
 }
 
 // fakeFull is HolyArrs with its limit of 8 open calls. A list of episodes

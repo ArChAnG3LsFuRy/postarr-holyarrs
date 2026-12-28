@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -539,53 +540,65 @@ func (a *app) seasonItems(ctx context.Context, t title) (map[int]map[string]stri
 	if t.Kind == "movie" {
 		return nil, nil
 	}
-	out := map[int]map[string]string{}
-	add := func(id string, seasons map[int]string) {
-		for n, item := range seasons {
-			if out[n] == nil {
-				out[n] = map[string]string{}
-			}
-			out[n][id] = item
-		}
+	type reply struct {
+		id, name string
+		seasons  map[int]string
+		err      error
 	}
-	var first error
-	asked := 0
-	if a.plex.on() {
-		show, err := a.plex.find(ctx, t)
-		var ss map[int]string
-		if err == nil && show != "" {
-			sc, stop := within(ctx, askTime)
-			if ss, err = a.plex.seasons(sc, show); err != nil {
-				tripOf(ctx).fail(plexID, orLate(sc, whySilent))
+	// All are asked at once, so one that never answers can't use up the time
+	// the others have. The replies keep the servers' order.
+	var asks []func() reply
+	add := func(id, name string, find func(context.Context, title) (string, error), list func(context.Context, string) (map[int]string, error)) {
+		asks = append(asks, func() reply {
+			show, err := find(ctx, t)
+			if err != nil || show == "" {
+				return reply{id, name, nil, err}
 			}
-			stop()
-		}
-		if err != nil {
-			first = err
-		} else {
-			asked++
-			add(plexID, ss)
-		}
+			sc, stop := within(ctx, askTime)
+			defer stop()
+			ss, err := list(sc, show)
+			if err != nil {
+				tripOf(ctx).fail(id, orLate(sc, whySilent))
+			}
+			return reply{id, name, ss, err}
+		})
+	}
+	if a.plex.on() {
+		add(plexID, "", a.plex.find, a.plex.seasons)
 	}
 	for _, s := range a.serversOn() {
-		show, err := s.find(ctx, t)
-		var ss map[int]string
-		if err == nil && show != "" {
-			sc, stop := within(ctx, askTime)
-			if ss, err = s.seasons(sc, show); err != nil {
-				tripOf(ctx).fail(s.id(), orLate(sc, whySilent))
-			}
-			stop()
-		}
-		if err != nil {
+		add(s.id(), s.label(), s.find, s.seasons)
+	}
+	replies := make([]reply, len(asks))
+	var wg sync.WaitGroup
+	for i, ask := range asks {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			replies[i] = ask()
+		}()
+	}
+	wg.Wait()
+	out := map[int]map[string]string{}
+	var first error
+	asked := 0
+	for _, r := range replies {
+		if r.err != nil {
 			if first == nil {
-				first = err
+				first = r.err
 			}
-			log.Printf("%s: could not read its seasons from %s: %v", t.Name, s.label(), err)
+			if r.name != "" { // Plex has never been logged here
+				log.Printf("%s: could not read its seasons from %s: %v", t.Name, r.name, r.err)
+			}
 			continue
 		}
 		asked++
-		add(s.id(), ss)
+		for n, item := range r.seasons {
+			if out[n] == nil {
+				out[n] = map[string]string{}
+			}
+			out[n][r.id] = item
+		}
 	}
 	if asked == 0 && first != nil {
 		return nil, first
