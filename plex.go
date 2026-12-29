@@ -40,6 +40,7 @@ type plex struct {
 	read    time.Time
 	status  string // the last problem, in words; empty when all is well
 	reading bool   // a new list is being read behind the scenes
+	gone    bool   // the last call found no way to Plex, however often it tried
 }
 
 func newPlex(base, token string) *plex {
@@ -57,10 +58,58 @@ func newPlex(base, token string) *plex {
 
 func (p *plex) on() bool { return p != nil && p.base != "" && p.token != "" }
 
+// plexWaits is how long a call waits before each new try when there was no way
+// to Plex: it can be out of reach for some seconds while it is busy. (A
+// variable, so a test need not wait as long.)
+var plexWaits = []time.Duration{2 * time.Second, 5 * time.Second}
+
+// plexAway is the error for a call that never got to Plex, so that making it
+// again is safe whatever it was.
+type plexAway struct{ error }
+
+// do makes a call to Plex, and makes it again when there was no way to Plex.
+// While Plex stays away, only the first call waits for it like that; the ones
+// after it are made once, until one gets through.
 func (p *plex) do(ctx context.Context, method, path string, body []byte, ctype string, out any) error {
 	if p.bad != "" {
 		return errors.New(p.bad)
 	}
+	var away plexAway
+	err := p.once(ctx, method, path, body, ctype, out)
+	p.mu.Lock()
+	gone := p.gone
+	p.mu.Unlock()
+	if !gone {
+		for _, wait := range plexWaits {
+			if !errors.As(err, &away) {
+				break
+			}
+			if end, ok := ctx.Deadline(); ok && time.Until(end) <= wait {
+				return err // no time left for it, which says nothing about Plex
+			}
+			select {
+			case <-ctx.Done():
+				return err
+			case <-time.After(wait):
+			}
+			err = p.once(ctx, method, path, body, ctype, out)
+		}
+	}
+	p.mu.Lock()
+	p.gone = errors.As(err, &away)
+	p.mu.Unlock()
+	return err
+}
+
+// noWay says whether a refusal is HolyArrs' own, given when it could not
+// connect to the server or the owner has not allowed it. It is a bare 403,
+// without the date and the other headers a server puts on its answers.
+func noWay(resp *http.Response) bool {
+	return resp.StatusCode == http.StatusForbidden && resp.ContentLength == 0 &&
+		resp.Header.Get("Date") == "" && resp.Header.Get("X-Plex-Protocol") == ""
+}
+
+func (p *plex) once(ctx context.Context, method, path string, body []byte, ctype string, out any) error {
 	var rd io.Reader
 	if body != nil {
 		rd = bytes.NewReader(body)
@@ -77,20 +126,29 @@ func (p *plex) do(ctx context.Context, method, path string, body []byte, ctype s
 	if ctype != "" {
 		req.Header.Set("Content-Type", ctype)
 	}
+	// Which call it was, for the log: the address within Plex, without the
+	// part after "?" (the token is never there, but nothing else is needed).
+	call := method + " " + strings.SplitN(path, "?", 2)[0]
+	away := func() error {
+		return plexAway{fmt.Errorf("could not connect to Plex for %s; if this keeps happening, check that it is running. If it is, %s", call, allowHint(p.base, "plex:32400"))}
+	}
 	resp, err := p.c.Do(req)
 	if err != nil {
+		// For an https address the same refusal comes as an error of this name.
+		if ue := (*url.Error)(nil); errors.As(err, &ue) && ue.Err.Error() == http.StatusText(http.StatusForbidden) {
+			return away()
+		}
 		return errors.New("could not reach Plex; check that it is running and its address is right, and " + allowHint(p.base, "plex:32400"))
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-	// Which call it was, for the log: the address within Plex, without the
-	// part after "?" (the token is never there, but nothing else is needed).
-	call := method + " " + strings.SplitN(path, "?", 2)[0]
 	switch {
+	case noWay(resp):
+		return away()
 	case resp.StatusCode == http.StatusUnauthorized:
 		return errors.New("Plex did not accept the token")
 	case resp.StatusCode == http.StatusForbidden:
-		return fmt.Errorf("Plex refused %s (403%s); if every call to Plex is refused, check that it is running. If it is, %s, or check the token is the server owner's", call, brief(raw), allowHint(p.base, "plex:32400"))
+		return fmt.Errorf("Plex refused %s (403%s); check the token is the server owner's", call, brief(raw))
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
 		err := fmt.Errorf("Plex answered %d to %s%s", resp.StatusCode, call, brief(raw))
 		if resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {

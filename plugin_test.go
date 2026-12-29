@@ -11,8 +11,10 @@ import (
 	"image"
 	"image/jpeg"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path"
 	"strconv"
@@ -1804,8 +1806,8 @@ func TestPickForNewArrival(t *testing.T) {
 	if m := pick("poster", "third12345.jpg").missed; !strings.Contains(m, "Not sent to Emby: it could not be asked. Check that it is running") {
 		t.Fatalf("Emby off from the start: %q", m)
 	}
-	if err := a.plex.do(ctx, http.MethodPost, "/x", nil, "", nil); err == nil || !strings.Contains(err.Error(), "check that it is running") {
-		t.Fatalf("a refusal should mention a server that is off: %v", err)
+	if err := a.plex.do(ctx, http.MethodPost, "/x", nil, "", nil); err == nil || !strings.HasPrefix(err.Error(), "Plex refused POST /x (403)") || strings.Contains(err.Error(), "check that it is running") {
+		t.Fatalf("a refusal by Plex itself, which is running: %v", err)
 	}
 }
 
@@ -2265,5 +2267,165 @@ func TestBusyHolyArrs(t *testing.T) {
 	}
 	if n := a.hub.short.Load(); n != 0 {
 		t.Fatalf("%d calls still counted as waiting", n)
+	}
+}
+
+// HolyArrs answers for a server it can't connect to with a bare 403. Plex
+// being away for a moment is waited out; a real refusal from Plex is not.
+func TestPlexAway(t *testing.T) {
+	was := plexWaits
+	plexWaits = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
+	defer func() { plexWaits = was }()
+
+	var mu sync.Mutex
+	away, tries, own, got := 0, 0, false, ""
+	set := func(n int, no bool) { mu.Lock(); away, tries, own, got = n, 0, no, ""; mu.Unlock() }
+	tried := func() int { mu.Lock(); defer mu.Unlock(); return tries }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		tries++
+		if tries <= away {
+			c, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_, _ = io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			_ = c.Close()
+			return
+		}
+		if own {
+			w.WriteHeader(403)
+			return
+		}
+		got = string(b)
+		_, _ = io.WriteString(w, `{"MediaContainer":{"Metadata":[{"ratingKey":"21","type":"season","index":1}]}}`)
+	}))
+	defer srv.Close()
+	p, ctx := newPlex(srv.URL, "tok"), context.Background()
+	p.bad = ""
+	list := func(ctx context.Context) error {
+		ss, err := p.seasons(ctx, "20")
+		if err == nil && ss[1] != "21" {
+			t.Fatalf("seasons %v", ss)
+		}
+		return err
+	}
+
+	// Away for a moment, once or twice: nobody notices, and a picture that is
+	// sent again is whole.
+	for n := 1; n <= 2; n++ {
+		set(n, false)
+		if err := list(ctx); err != nil || tried() != n+1 {
+			t.Fatalf("away %d times: %v after %d tries", n, err, tried())
+		}
+	}
+	set(1, false)
+	if err := p.do(ctx, http.MethodPost, "/library/metadata/21/posters", []byte("picture"), "image/jpeg", nil); err != nil || got != "picture" {
+		t.Fatalf("sending: %v, Plex got %q", err, got)
+	}
+
+	// Away for good: said in plain words, and only the first call waits for it.
+	set(1000, false)
+	err := list(ctx)
+	if err == nil || !strings.HasPrefix(err.Error(), "could not connect to Plex for GET /library/metadata/20/children;") || strings.Contains(err.Error(), "refused") || tried() != 3 {
+		t.Fatalf("away: %v after %d tries", err, tried())
+	}
+	if !strings.Contains(err.Error(), "check that it is running") || !strings.Contains(err.Error(), "Also allow your own server") {
+		t.Fatalf("away, without what to do: %v", err)
+	}
+	if !plexSilent(err) {
+		t.Fatal("being away was taken for an answer")
+	}
+	set(1000, false)
+	if err := list(ctx); err == nil || tried() != 1 {
+		t.Fatalf("still away: %v after %d tries", err, tried())
+	}
+	// Back again, and the next time it is away is waited out once more.
+	set(0, false)
+	if err := list(ctx); err != nil {
+		t.Fatal(err)
+	}
+	set(1, false)
+	if err := list(ctx); err != nil || tried() != 2 {
+		t.Fatalf("away again: %v after %d tries", err, tried())
+	}
+
+	// A page with no time left doesn't wait, and that is not held against Plex.
+	set(1, false)
+	short, stop := context.WithTimeout(ctx, 15*time.Millisecond)
+	if err := list(short); err == nil || tried() != 1 {
+		t.Fatalf("no time: %v after %d tries", err, tried())
+	}
+	stop()
+	set(1, false)
+	if err := list(ctx); err != nil {
+		t.Fatalf("after a page without time: %v", err)
+	}
+
+	// With an https address HolyArrs refuses the tunnel to Plex instead.
+	asked := 0
+	gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		asked++
+		mu.Unlock()
+		w.WriteHeader(403)
+	}))
+	defer gate.Close()
+	through, _ := url.Parse(gate.URL)
+	safe := newPlex("https://plex.test:32400", "tok")
+	safe.c.Transport = &http.Transport{Proxy: http.ProxyURL(through)}
+	if _, err := safe.seasons(ctx, "20"); err == nil || !strings.HasPrefix(err.Error(), "could not connect to Plex for GET ") || asked != 3 {
+		t.Fatalf("https: %v after %d tries", err, asked)
+	}
+
+	// Plex's own no is an answer, not tried again.
+	set(0, true)
+	if err := list(ctx); err == nil || !strings.HasPrefix(err.Error(), "Plex refused GET ") || tried() != 1 {
+		t.Fatalf("refused: %v after %d tries", err, tried())
+	}
+}
+
+// Someone leaving a page before it is there is not reported; a page that took
+// too long, and any other failure, is.
+func TestPageLeft(t *testing.T) {
+	was := pageTime
+	defer func() { pageTime = was; log.SetOutput(os.Stderr) }()
+	for _, c := range []struct {
+		name, answer string
+		status       int
+		limit        time.Duration
+		want         string
+	}{
+		{"left", `{"error":"no such job waiting"}`, 404, time.Minute, ""},
+		{"too slow", `{"error":"no such job waiting"}`, 404, 0, "too late for HolyArrs"},
+		{"another 404", `{"error":"not found"}`, 404, time.Minute, "could not answer a page request"},
+		{"broken", `{"error":"oops"}`, 500, time.Minute, "could not answer a page request"},
+	} {
+		pageTime = c.limit
+		ctx, stop := context.WithCancel(context.Background())
+		given := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost:
+				w.WriteHeader(c.status)
+				_, _ = io.WriteString(w, c.answer)
+			case !given:
+				given = true
+				_, _ = io.WriteString(w, `{"id":"j1","op":"file","payload":{"path":"choose.html"}}`)
+			default: // it came back for more, so the answer has been dealt with
+				stop()
+				w.WriteHeader(204)
+			}
+		}))
+		var out bytes.Buffer
+		log.SetOutput(&out)
+		(&app{hub: newHub(srv.URL, "x")}).servePages(ctx)
+		srv.Close()
+		if !given || (c.want == "") != (out.Len() == 0) || !strings.Contains(out.String(), c.want) {
+			t.Errorf("%s: logged %q, want %q", c.name, out.String(), c.want)
+		}
 	}
 }

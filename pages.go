@@ -60,6 +60,10 @@ const (
 	thumbBudget   = 520 << 10
 )
 
+// HolyArrs waits 10 seconds for a page; everything on one finishes before
+// that. (A variable, so a test need not wait as long.)
+var pageTime = 8 * time.Second
+
 func (a *app) pageFile(ctx context.Context, j job) ([]byte, error) {
 	var p struct {
 		Path string `json:"path"`
@@ -75,8 +79,7 @@ func (a *app) pageFile(ctx context.Context, j job) ([]byte, error) {
 	if m[2] != "" {
 		args = strings.Split(m[2][1:], "~")
 	}
-	// HolyArrs waits 10 seconds for a page; everything here finishes before that.
-	c, cancel := context.WithTimeout(ctx, 8*time.Second)
+	c, cancel := context.WithTimeout(ctx, pageTime)
 	defer cancel()
 	data := a.view(c, m[1], args)
 	data["version"] = version

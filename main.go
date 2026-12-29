@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const version = "1.0.5"
+const version = "1.0.6"
 
 func main() {
 	log.SetFlags(0)
@@ -180,13 +180,27 @@ func (a *app) servePages(ctx context.Context) {
 			}
 			continue
 		}
+		start := time.Now()
 		body, ferr := a.pageFile(ctx, j)
 		if ferr != nil {
 			_ = a.hub.answer(ctx, "pages", j.ID, map[string]any{"status": 404}, "")
 			continue
 		}
 		if err := a.hub.answer(ctx, "pages", j.ID, map[string]any{"status": 200, "body": body}, ""); err != nil && ctx.Err() == nil {
-			log.Printf("could not answer a page request: %v", err)
+			took := time.Since(start)
+			switch {
+			case !leftPage(err):
+				log.Printf("could not answer a page request: %v", err)
+			case took >= pageTime:
+				log.Printf("a page was ready after %d seconds, too late for HolyArrs", int(took.Seconds()))
+			}
 		}
 	}
+}
+
+// leftPage says whether HolyArrs turned an answer down because nobody waits
+// for the page any more: most often someone went on to another page before
+// this one was there, which is no fault.
+func leftPage(err error) bool {
+	return hubStatus(err) == http.StatusNotFound && strings.Contains(err.Error(), "no such job waiting")
 }
