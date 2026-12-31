@@ -48,7 +48,7 @@ func newPlex(base, token string) *plex {
 	if base != "" && !strings.Contains(base, "://") {
 		base = "http://" + base
 	}
-	p := &plex{base: base, token: strings.TrimSpace(token), c: &http.Client{Timeout: 60 * time.Second}}
+	p := &plex{base: base, token: strings.TrimSpace(token), c: serverClient()}
 	// HolyArrs lets a plugin reach names only, never an address written as numbers.
 	if u, err := url.Parse(base); err == nil && net.ParseIP(u.Hostname()) != nil {
 		p.bad = "the Plex address is written as numbers (" + u.Hostname() + "), and HolyArrs only lets a plugin reach a name. Use the server's name instead, like http://plex:32400 (or http://host.docker.internal:32400 when Plex runs on the same computer outside Docker), then " + allowHint("", "plex:32400")
@@ -63,10 +63,6 @@ func (p *plex) on() bool { return p != nil && p.base != "" && p.token != "" }
 // variable, so a test need not wait as long.)
 var plexWaits = []time.Duration{2 * time.Second, 5 * time.Second}
 
-// plexAway is the error for a call that never got to Plex, so that making it
-// again is safe whatever it was.
-type plexAway struct{ error }
-
 // do makes a call to Plex, and makes it again when there was no way to Plex.
 // While Plex stays away, only the first call waits for it like that; the ones
 // after it are made once, until one gets through.
@@ -74,7 +70,7 @@ func (p *plex) do(ctx context.Context, method, path string, body []byte, ctype s
 	if p.bad != "" {
 		return errors.New(p.bad)
 	}
-	var away plexAway
+	var away awayError
 	err := p.once(ctx, method, path, body, ctype, out)
 	p.mu.Lock()
 	gone := p.gone
@@ -92,21 +88,17 @@ func (p *plex) do(ctx context.Context, method, path string, body []byte, ctype s
 				return err
 			case <-time.After(wait):
 			}
-			err = p.once(ctx, method, path, body, ctype, out)
+			again := p.once(ctx, method, path, body, ctype, out)
+			if again != nil && ctx.Err() != nil {
+				return err // cut short, so what the try before it found stands
+			}
+			err = again
 		}
 	}
 	p.mu.Lock()
 	p.gone = errors.As(err, &away)
 	p.mu.Unlock()
 	return err
-}
-
-// noWay says whether a refusal is HolyArrs' own, given when it could not
-// connect to the server or the owner has not allowed it. It is a bare 403,
-// without the date and the other headers a server puts on its answers.
-func noWay(resp *http.Response) bool {
-	return resp.StatusCode == http.StatusForbidden && resp.ContentLength == 0 &&
-		resp.Header.Get("Date") == "" && resp.Header.Get("X-Plex-Protocol") == ""
 }
 
 func (p *plex) once(ctx context.Context, method, path string, body []byte, ctype string, out any) error {
@@ -129,22 +121,16 @@ func (p *plex) once(ctx context.Context, method, path string, body []byte, ctype
 	// Which call it was, for the log: the address within Plex, without the
 	// part after "?" (the token is never there, but nothing else is needed).
 	call := method + " " + strings.SplitN(path, "?", 2)[0]
-	away := func() error {
-		return plexAway{fmt.Errorf("could not connect to Plex for %s; if this keeps happening, check that it is running. If it is, %s", call, allowHint(p.base, "plex:32400"))}
-	}
 	resp, err := p.c.Do(req)
 	if err != nil {
-		// For an https address the same refusal comes as an error of this name.
-		if ue := (*url.Error)(nil); errors.As(err, &ue) && ue.Err.Error() == http.StatusText(http.StatusForbidden) {
-			return away()
-		}
-		return errors.New("could not reach Plex; check that it is running and its address is right, and " + allowHint(p.base, "plex:32400"))
+		return notReached("Plex", call, p.base, "plex:32400", err)
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if why, no := refusal(resp); no {
+		return notReached("Plex", call, p.base, "plex:32400", why)
+	}
+	raw, cut := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	switch {
-	case noWay(resp):
-		return away()
 	case resp.StatusCode == http.StatusUnauthorized:
 		return errors.New("Plex did not accept the token")
 	case resp.StatusCode == http.StatusForbidden:
@@ -157,11 +143,17 @@ func (p *plex) once(ctx context.Context, method, path string, body []byte, ctype
 		return err
 	}
 	if b, ok := out.(*[]byte); ok {
+		if cut != nil {
+			return brokeOff("Plex", cut)
+		}
 		*b = raw // a picture, as Plex sent it
 		return nil
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
+			if cut != nil {
+				return brokeOff("Plex", cut)
+			}
 			// What went wrong, without any of the answer's own text.
 			first := byte('?')
 			if len(raw) > 0 {

@@ -108,8 +108,11 @@ Save the settings too, and Postarr restarts. On the **Postarr** page, choose **A
 
 | What you see | What to do |
 |---|---|
-| "Could not connect to Plex" now and then on the **Automatic** page | Nothing: Plex was busy or restarting, and the next check looks again. If it is there at every check, see the next row |
-| "Could not connect to Plex" at every check, "Plex refused", or "The call to Emby was refused" (or the same for Jellyfin) | Check that the server is running. If it is, add the server's name and port, without `http://`, under **Also allow your own server** (**System > Add-ons**, **Postarr**, the **Choices** tab; see step 4), and check the key belongs to an administrator |
+| "Could not connect to Plex" (or Emby, Jellyfin) now and then on the **Automatic** page | Nothing: the server was busy or restarting, and the next check looks again. If it is there at every check, check that the server is running and that its address in Postarr's settings is right. On HolyArrs 1.4.22 and older it can also mean the next row |
+| "HolyArrs did not let Postarr reach Plex" (or Emby, Jellyfin) | Add the server's name and port, without `http://`, under **Also allow your own server** (**System > Add-ons**, **Postarr**, the **Choices** tab; see step 4) |
+| "HolyArrs is in offline mode" | Turn offline mode off in HolyArrs |
+| "Plex refused", or "Emby refused the call" (or the same for Jellyfin) | Check that the token or key in Postarr's settings belongs to the server's owner or an administrator |
+| "Did not answer in time" | The server is running slowly. Try again in a moment, or let the next check do it |
 | "Not sent to Plex" (or Emby, Jellyfin) after picking a picture | The message says why: the server is off or didn't answer in time, it didn't take the picture, or it doesn't have the title or season yet. The others still got it. In automatic mode it is sent at a later check, except a background for Plex; otherwise pick it again |
 | "Left as it is for now" or "didn't answer" on the **Automatic** page | HolyArrs, Plex or TMDB couldn't say which badges the title should have, so its poster was not redrawn. The next check looks again. If it keeps happening for shows, check that the computer or drive holding your media is on and can be reached |
 | A media server address is refused | Write it as a name, not as numbers (see step 4) |

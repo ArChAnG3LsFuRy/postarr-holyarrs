@@ -2376,7 +2376,7 @@ func TestPlexAway(t *testing.T) {
 	defer gate.Close()
 	through, _ := url.Parse(gate.URL)
 	safe := newPlex("https://plex.test:32400", "tok")
-	safe.c.Transport = &http.Transport{Proxy: http.ProxyURL(through)}
+	safe.c.Transport.(*http.Transport).Proxy = http.ProxyURL(through)
 	if _, err := safe.seasons(ctx, "20"); err == nil || !strings.HasPrefix(err.Error(), "could not connect to Plex for GET ") || asked != 3 {
 		t.Fatalf("https: %v after %d tries", err, asked)
 	}

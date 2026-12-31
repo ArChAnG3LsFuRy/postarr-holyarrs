@@ -266,7 +266,7 @@ func newMB(kind, name, base, key string) *mbServer {
 	if kind == "emby" {
 		base = strings.TrimSuffix(base, "/emby")
 	}
-	m := &mbServer{kind: kind, name: name, base: base, key: strings.TrimSpace(key), c: &http.Client{Timeout: 60 * time.Second}}
+	m := &mbServer{kind: kind, name: name, base: base, key: strings.TrimSpace(key), c: serverClient()}
 	// HolyArrs lets a plugin reach names only, never an address written as numbers.
 	if u, err := url.Parse(base); err == nil && net.ParseIP(u.Hostname()) != nil {
 		m.bad = "the " + name + " address is written as numbers (" + u.Hostname() + "), and HolyArrs only lets a plugin reach a name. Use the server's name instead, like http://" + kind + ":8096 (or http://host.docker.internal:8096 when " + name + " runs on the same computer outside Docker), then " + allowHint("", kind+":8096")
@@ -338,20 +338,30 @@ func (m *mbServer) do(ctx context.Context, method, path string, body []byte, cty
 	}
 	resp, err := m.c.Do(req)
 	if err != nil {
-		return errors.New("could not reach " + m.name + "; check that it is running and its address is right, and " + allowHint(m.base, m.kind+":8096"))
+		return notReached(m.name, "", m.base, m.kind+":8096", err)
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if why, no := refusal(resp); no {
+		err := notReached(m.name, "", m.base, m.kind+":8096", why)
+		if why == "" { // or its own no: not every version is sure to put a date on it
+			err = fmt.Errorf("%w, or check the API key is an administrator's", err)
+		}
+		return err
+	}
+	raw, cut := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized:
 		return errors.New(m.name + " did not accept the API key")
 	case resp.StatusCode == http.StatusForbidden:
-		return errors.New("the call to " + m.name + " was refused; check that it is running. If it is, " + allowHint(m.base, m.kind+":8096") + ", or check the API key is an administrator's")
+		return errors.New(m.name + " refused the call (403); check the API key is an administrator's")
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
 		return fmt.Errorf("%s answered %d", m.name, resp.StatusCode)
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
+			if cut != nil {
+				return brokeOff(m.name, cut)
+			}
 			// What went wrong, without any of the answer's own text.
 			log.Printf("%s %s: answer of %d bytes (%s) not understood: %v", m.name, path, len(raw), resp.Header.Get("Content-Type"), err)
 			return errors.New("could not read " + m.name + "'s answer")

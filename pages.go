@@ -502,7 +502,7 @@ func (a *app) pickView(ctx context.Context, id int64, art, saved, problem string
 			sort.Ints(nums)
 			out["seasons"] = nums
 		} else if isSeason {
-			out["error"] = "Your media server did not answer in time. Try again in a moment. (" + err.Error() + ")"
+			out["error"] = "Your media server could not be asked for this show's seasons. Try again in a moment. (" + err.Error() + ")"
 			return out
 		}
 	}

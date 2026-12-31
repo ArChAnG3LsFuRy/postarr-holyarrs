@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const version = "1.0.6"
+const version = "1.0.7"
 
 func main() {
 	log.SetFlags(0)
