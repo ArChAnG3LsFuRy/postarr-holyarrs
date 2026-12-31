@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,9 +38,9 @@ func gatekeeper(t *testing.T, answer string) (*url.URL, *atomic.Int32) {
 func via(c *http.Client, u *url.URL) { c.Transport.(*http.Transport).Proxy = http.ProxyURL(u) }
 
 func quickWaits(t *testing.T) {
-	was := plexWaits
-	plexWaits = []time.Duration{time.Millisecond, 2 * time.Millisecond}
-	t.Cleanup(func() { plexWaits = was })
+	was := awayWaits
+	awayWaits = []time.Duration{time.Millisecond, 2 * time.Millisecond}
+	t.Cleanup(func() { awayWaits = was })
 }
 
 // Whatever HolyArrs answers for a call it doesn't put through, in its old way
@@ -94,7 +96,7 @@ func TestHolyArrsRefusals(t *testing.T) {
 				via(m.c, u)
 				calls.Store(0)
 				err = m.do(context.Background(), http.MethodGet, "/x", nil, "", nil)
-				check(m.name, 1)
+				check(m.name, tries)
 			}
 		}
 	}
@@ -181,5 +183,222 @@ func TestRetryCutShort(t *testing.T) {
 	hang = false
 	if err := p.do(context.Background(), http.MethodGet, "/x", nil, "", nil); err != nil || calls.Load() != 3 {
 		t.Fatalf("the next call: %v after %d tries", err, calls.Load())
+	}
+}
+
+// Emby and Jellyfin wait out a short time away like Plex does, and a picture
+// sent again is whole. While one stays away, only the first call waits for it.
+func TestAllWaitOutADropout(t *testing.T) {
+	quickWaits(t)
+	var calls, away atomic.Int32
+	var got atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		if calls.Add(1) <= away.Load() {
+			w.Header().Set(refusedBy, "could not connect")
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		got.Store(string(b))
+	}))
+	defer srv.Close()
+	p, e, j := newPlex(srv.URL, "tok"), newEmby(srv.URL, "k"), newJellyfin(srv.URL, "k")
+	p.bad, e.bad, j.bad = "", "", ""
+	for name, do := range map[string]func(context.Context, string, string, []byte, string, any) error{"Plex": p.do, "Emby": e.do, "Jellyfin": j.do} {
+		send := func(n int32) error {
+			calls.Store(0)
+			away.Store(n)
+			got.Store("")
+			return do(context.Background(), http.MethodPost, "/x", []byte("picture"), "image/jpeg", nil)
+		}
+		for n := int32(1); n <= 2; n++ {
+			if err := send(n); err != nil || calls.Load() != n+1 || got.Load() != "picture" {
+				t.Errorf("%s away %d times: %v after %d tries, it got %q", name, n, err, calls.Load(), got.Load())
+			}
+		}
+		if err := send(100); err == nil || calls.Load() != 3 {
+			t.Errorf("%s away: %v after %d tries", name, err, calls.Load())
+		}
+		if err := send(100); err == nil || calls.Load() != 1 {
+			t.Errorf("%s still away: %v after %d tries", name, err, calls.Load())
+		}
+		if err := send(0); err != nil {
+			t.Errorf("%s back: %v", name, err)
+		}
+		if err := send(1); err != nil || calls.Load() != 2 {
+			t.Errorf("%s away again: %v after %d tries", name, err, calls.Load())
+		}
+	}
+}
+
+// Waiting for one server leaves a page time for the rest of its work: of a
+// page's 8 seconds (here 800 ms) the first wait is taken and the second isn't.
+func TestWaitsLeaveAPageTime(t *testing.T) {
+	was := awayWaits
+	awayWaits = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond}
+	defer func() { awayWaits = was }()
+	ctx, stop := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer stop()
+	var w way
+	tries, from := 0, time.Now()
+	err := w.call(ctx, func() error { tries++; return awayError{errors.New("away")} })
+	if err == nil || tries != 2 || time.Since(from) > 450*time.Millisecond || w.gone {
+		t.Fatalf("%v: %d tries in %v, gone %v", err, tries, time.Since(from), w.gone)
+	}
+}
+
+// A connection that drops before the answer is not a matter of what HolyArrs
+// lets through, and nor is a server that can't be reached for another reason:
+// HolyArrs says so itself when it is.
+func TestDroppedConnection(t *testing.T) {
+	u, calls := gatekeeper(t, "")
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	for _, c := range []struct {
+		base string
+		via  *url.URL
+		want string
+	}{
+		{"http://media.test:1234", u, "the connection to %s broke off before it answered"},
+		{gone.URL, nil, "could not reach %s; check that it is running and its address is right"},
+	} {
+		p, m := newPlex(c.base, "tok"), newJellyfin(c.base, "k")
+		p.bad, m.bad = "", ""
+		if c.via != nil {
+			via(p.c, c.via)
+			via(m.c, c.via)
+		}
+		calls.Store(0)
+		for name, err := range map[string]error{
+			"Plex":     p.do(context.Background(), http.MethodPost, "/x", []byte("pic"), "", nil),
+			"Jellyfin": m.do(context.Background(), http.MethodPost, "/x", []byte("pic"), "", nil),
+		} {
+			if err == nil || !strings.HasPrefix(err.Error(), strings.Replace(c.want, "%s", name, 1)) || strings.Contains(err.Error(), "allow") {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+		// It may have got the call, so it isn't sent again.
+		if c.via != nil && calls.Load() != 2 {
+			t.Errorf("%d calls, want one each", calls.Load())
+		}
+	}
+}
+
+// The Automatic page still shows how the other servers are doing when one
+// takes a call and never answers it.
+func TestAutomaticPageWithAHungServer(t *testing.T) {
+	hung := slowServer(t, func(*http.Request) bool { return true }, func(http.ResponseWriter, *http.Request) {})
+	jelly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"Items":[{"Id":"a","Type":"Movie","ProviderIds":{"Tmdb":"348"}}],"TotalRecordCount":1}`)
+	}))
+	defer jelly.Close()
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `[{"id":1,"kind":"movie","title":"Alien","tmdb_id":348},{"id":2,"kind":"movie","title":"Heat","tmdb_id":949}]`)
+	}))
+	defer hub.Close()
+	p, e, j := newPlex(hung.URL, "tok"), newEmby(hung.URL, "k"), newJellyfin(jelly.URL, "k")
+	p.bad, e.bad, j.bad = "", "", ""
+	a := &app{tmdb: newTMDB("", ""), jobs: map[string]*applyJob{}, st: openStore(""), hub: newHub(hub.URL, "x"), ctx: context.Background(),
+		pending: map[int64]bool{}, qcache: map[int64]qEntry{}, plex: p, more: newExtra("", ""), servers: []server{e, j}}
+	for _, args := range [][]string{nil, {"plex"}} {
+		ctx, stop := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		out := a.view(ctx, "auto", args)
+		stop()
+		rows, _ := out["servers"].([]map[string]any)
+		if len(rows) != 2 || rows[0]["name"] != "Emby" || rows[1]["name"] != "Jellyfin" {
+			t.Fatalf("%v: rows %v", args, rows)
+		}
+		if s, _ := out["plex_problem"].(string); !strings.Contains(s, "did not answer in time") {
+			t.Errorf("%v: Plex: %v", args, out["plex_problem"])
+		}
+		if s, _ := rows[0]["problem"].(string); !strings.Contains(s, "did not answer in time") {
+			t.Errorf("%v: Emby: %v", args, rows[0])
+		}
+		if rows[1]["problem"] != "" || rows[1]["titles"] != 1 {
+			t.Errorf("%v: Jellyfin: %v", args, rows[1])
+		}
+		if args != nil && (rows[1]["tested"] != true || rows[1]["all"] != 2 || rows[1]["found"] != 1 || out["sources"] == nil) {
+			t.Errorf("tested: %v, sources %v", rows[1], out["sources"])
+		}
+	}
+}
+
+// A collection that is no longer wanted stays Postarr's to delete until Plex
+// has deleted it, or shows it is now something else.
+func TestUnwantedCollection(t *testing.T) {
+	quickWaits(t)
+	var mu sync.Mutex
+	there, name, refuse := true, "Horror", ""
+	deletes := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if refuse != "" && strings.HasPrefix(r.Method+" "+r.URL.Path, refuse) {
+			w.Header().Set(refusedBy, "could not connect")
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		coll := `{"MediaContainer":{"Metadata":[]}}`
+		if there {
+			coll = `{"MediaContainer":{"Metadata":[{"ratingKey":"50","type":"collection","title":"` + name + `"}]}}`
+		}
+		switch {
+		case r.Method == http.MethodDelete && r.URL.Path == "/library/collections/50":
+			deletes++
+			there = false
+		case r.URL.Path == "/":
+			_, _ = io.WriteString(w, `{"MediaContainer":{"machineIdentifier":"m"}}`)
+		case r.URL.Path == "/library/sections":
+			_, _ = io.WriteString(w, `{"MediaContainer":{"Directory":[{"key":"1","type":"movie","title":"Movies"}]}}`)
+		case r.URL.Path == "/library/sections/1/collections", r.URL.Path == "/library/metadata/50":
+			_, _ = io.WriteString(w, coll)
+		case r.URL.Path == "/library/sections/1/all":
+			_, _ = io.WriteString(w, `{"MediaContainer":{"Metadata":[]}}`)
+		default:
+			t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	for _, c := range []struct {
+		name, title, refuse, do string
+		mine                    bool // still Postarr's after the first go
+	}{
+		{"away for the look", "Horror", "GET /library/metadata/50", "failed", true},
+		{"away for the delete", "Horror", "DELETE ", "failed", true},
+		{"all well", "Horror", "", "delete", false},
+		{"now something else", "My own", "", "kept", false},
+	} {
+		mu.Lock()
+		there, name, refuse, deletes = true, c.title, c.refuse, 0
+		mu.Unlock()
+		p := newPlex(srv.URL, "tok")
+		p.bad = ""
+		a := &app{tmdb: newTMDB("", ""), st: openStore(t.TempDir()), ctx: context.Background(), plex: p, more: newExtra("", "")}
+		a.st.changeAutoColl(func(cfg *autoCfg) {
+			cfg.Managed = map[string]managed{"50": {Set: "content.genre", Name: "Horror", Section: "1"}}
+		})
+		run := func() acRow {
+			t.Helper()
+			rows, _, err := a.runAC(context.Background(), true)
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("%s: %v, rows %+v", c.name, err, rows)
+			}
+			return rows[0]
+		}
+		if r := run(); r.Do != c.do || (r.Note == "") != (c.do == "delete") {
+			t.Errorf("%s: %+v", c.name, r)
+		}
+		if _, mine := a.st.autoColl().Managed["50"]; mine != c.mine {
+			t.Errorf("%s: still Postarr's: %v", c.name, mine)
+		}
+		if !c.mine {
+			continue
+		}
+		mu.Lock()
+		refuse = ""
+		mu.Unlock()
+		if r := run(); r.Do != "delete" || deletes != 1 || len(a.st.autoColl().Managed) != 0 {
+			t.Errorf("%s, the next time: %+v, %d deletes, still Postarr's: %v", c.name, r, deletes, a.st.autoColl().Managed)
+		}
 	}
 }

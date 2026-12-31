@@ -2273,9 +2273,9 @@ func TestBusyHolyArrs(t *testing.T) {
 // HolyArrs answers for a server it can't connect to with a bare 403. Plex
 // being away for a moment is waited out; a real refusal from Plex is not.
 func TestPlexAway(t *testing.T) {
-	was := plexWaits
-	plexWaits = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
-	defer func() { plexWaits = was }()
+	was := awayWaits
+	awayWaits = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
+	defer func() { awayWaits = was }()
 
 	var mu sync.Mutex
 	away, tries, own, got := 0, 0, false, ""

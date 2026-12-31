@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -55,6 +58,55 @@ func serverClient() *http.Client {
 // it was, and may help.
 type awayError struct{ error }
 
+// awayWaits is how long a call waits before each new try when there was no way
+// to the server: it can be out of reach for some seconds while it is busy. (A
+// variable, so a test need not wait as long.)
+var awayWaits = []time.Duration{2 * time.Second, 5 * time.Second}
+
+// way is the way to one media server.
+type way struct {
+	mu   sync.Mutex
+	gone bool // the last call found no way there, however often it tried
+}
+
+// call makes a call, and makes it again when there was no way to the server.
+// While the server stays away, only the first call waits for it like that; the
+// ones after it are made once, until one gets through.
+func (w *way) call(ctx context.Context, once func() error) error {
+	var away awayError
+	err := once()
+	w.mu.Lock()
+	gone := w.gone
+	w.mu.Unlock()
+	if !gone {
+		for _, wait := range awayWaits {
+			if !errors.As(err, &away) {
+				break
+			}
+			// A page has more to do than wait for one server, so a wait has to
+			// leave a good part of its time. When it doesn't, that says nothing
+			// about the server.
+			if end, ok := ctx.Deadline(); ok && time.Until(end) < wait*3/2 {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return err
+			case <-time.After(wait):
+			}
+			again := once()
+			if again != nil && ctx.Err() != nil {
+				return err // cut short, so what the try before it found stands
+			}
+			err = again
+		}
+	}
+	w.mu.Lock()
+	w.gone = errors.As(err, &away)
+	w.mu.Unlock()
+	return err
+}
+
 // notReached puts in words why a call to a media server got no answer from
 // it. err is how the call ended: a refused, or what the client gave. call says
 // which call it was ("" when that doesn't matter), and base and example are
@@ -69,8 +121,11 @@ func notReached(name, call, base, example string, err error) error {
 		// HolyArrs turns down at once what isn't allowed, so there is nothing
 		// to allow here.
 		return errors.New(name + " did not answer in time; check that it is running well")
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, syscall.ECONNRESET):
+		return errors.New("the connection to " + name + " broke off before it answered; check that it is running well")
 	default:
-		return errors.New("could not reach " + name + "; check that it is running and its address is right, and " + allowHint(base, example))
+		// Nor here, or HolyArrs would have said so.
+		return errors.New("could not reach " + name + "; check that it is running and its address is right")
 	}
 	away := "could not connect to " + name
 	if call != "" {

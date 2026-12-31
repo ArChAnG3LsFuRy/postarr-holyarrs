@@ -246,6 +246,7 @@ type mbServer struct {
 	key  string
 	bad  string // why the address can't work, in words; empty when it can
 	c    *http.Client
+	way  way
 
 	mu      sync.Mutex
 	index   map[string]string // "movie:tmdb:123" or "show:imdb:tt1" -> item id
@@ -310,10 +311,15 @@ func (m *mbServer) id() string    { return m.kind }
 func (m *mbServer) label() string { return m.name }
 func (m *mbServer) on() bool      { return m != nil && m.base != "" && m.key != "" }
 
+// do makes a call to the server, and waits out a short time without a way there.
 func (m *mbServer) do(ctx context.Context, method, path string, body []byte, ctype string, out any) error {
 	if m.bad != "" {
 		return errors.New(m.bad)
 	}
+	return m.way.call(ctx, func() error { return m.once(ctx, method, path, body, ctype, out) })
+}
+
+func (m *mbServer) once(ctx context.Context, method, path string, body []byte, ctype string, out any) error {
 	var rd io.Reader
 	if body != nil {
 		rd = bytes.NewReader(body)

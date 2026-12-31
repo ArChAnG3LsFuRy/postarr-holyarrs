@@ -186,56 +186,77 @@ func (a *app) view(ctx context.Context, name string, args []string) map[string]a
 		hand, auto := a.st.counts()
 		out := map[string]any{"view": "auto", "on": a.st.auto(), "run": a.run(), "hand": hand, "auto": auto,
 			"textless": a.st.textless(), "season_textless": a.st.seasonTextless(), "every": int(a.every / time.Minute), "has_key": a.tmdb.key != "", "plex_on": a.plex.on()}
-		if tested {
-			out["sources"] = a.checkSources(ctx)
+		// All are asked at once, so one that never answers can't use up the
+		// time the others have. The test button asks them afresh; otherwise the
+		// last answer will do.
+		var wg sync.WaitGroup
+		also := func(f func()) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				f()
+			}()
 		}
-		if a.plex.on() {
-			// The test button asks Plex afresh; otherwise the last answer will do.
-			err := a.plex.load(ctx, tested)
-			out["plex_titles"], out["plex_problem"] = a.plex.state()
-			if tested && err == nil {
-				// How many of HolyArrs' titles Plex has: those are the ones posters can go to.
-				out["plex_tested"] = true
-				if ts, terr := a.hub.titles(ctx); terr == nil {
-					all, found := 0, 0
-					for _, t := range ts {
-						if t.Kind != "movie" && t.Kind != "show" {
-							continue
-						}
-						all++
-						if k, _ := a.plex.find(ctx, t); k != "" {
-							found++
-						}
-					}
-					out["plex_all"], out["plex_found"] = all, found
+		titles := sync.OnceValues(func() ([]title, error) { return a.hub.titles(ctx) })
+		// found counts HolyArrs' movies and shows, and how many of them a server
+		// has: those are the ones posters can go to.
+		found := func(find func(context.Context, title) (string, error)) (all, has int, ok bool) {
+			ts, err := titles()
+			if err != nil {
+				return 0, 0, false
+			}
+			for _, t := range ts {
+				if t.Kind != "movie" && t.Kind != "show" {
+					continue
+				}
+				all++
+				if k, _ := find(ctx, t); k != "" {
+					has++
 				}
 			}
+			return all, has, true
+		}
+		var sources []map[string]any
+		if tested {
+			also(func() { sources = a.checkSources(ctx) })
+		}
+		plexRow := map[string]any{}
+		if a.plex.on() {
+			also(func() {
+				err := a.plex.load(ctx, tested)
+				plexRow["plex_titles"], plexRow["plex_problem"] = a.plex.state()
+				if tested && err == nil {
+					plexRow["plex_tested"] = true
+					if all, has, ok := found(a.plex.find); ok {
+						plexRow["plex_all"], plexRow["plex_found"] = all, has
+					}
+				}
+			})
 		} else if tested {
-			out["plex_problem"] = "Fill in both the Plex address and the Plex token in the plugin's settings first."
+			plexRow["plex_problem"] = "Fill in both the Plex address and the Plex token in the plugin's settings first."
 		}
 		// Emby and Jellyfin: one row each that is set up, with how it is doing.
-		var rows []map[string]any
-		for _, s := range a.serversOn() {
-			err := s.load(ctx, tested)
-			n, problem := s.state()
-			row := map[string]any{"name": s.label(), "titles": n, "problem": problem}
-			if tested && err == nil {
-				row["tested"] = true
-				if ts, terr := a.hub.titles(ctx); terr == nil {
-					all, found := 0, 0
-					for _, t := range ts {
-						if t.Kind != "movie" && t.Kind != "show" {
-							continue
-						}
-						all++
-						if k, _ := s.find(ctx, t); k != "" {
-							found++
-						}
+		servers := a.serversOn()
+		rows := make([]map[string]any, len(servers))
+		for i, s := range servers {
+			also(func() {
+				err := s.load(ctx, tested)
+				n, problem := s.state()
+				rows[i] = map[string]any{"name": s.label(), "titles": n, "problem": problem}
+				if tested && err == nil {
+					rows[i]["tested"] = true
+					if all, has, ok := found(s.find); ok {
+						rows[i]["all"], rows[i]["found"] = all, has
 					}
-					row["all"], row["found"] = all, found
 				}
-			}
-			rows = append(rows, row)
+			})
+		}
+		wg.Wait()
+		if tested {
+			out["sources"] = sources
+		}
+		for k, v := range plexRow {
+			out[k] = v
 		}
 		out["servers"] = rows
 		out["feed"] = activity.recent(60)

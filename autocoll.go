@@ -345,15 +345,18 @@ func (p *plex) collKeys(ctx context.Context, id string) ([]string, error) {
 	return out, nil
 }
 
+// errNotOurs is for a collection that has been changed into something else.
+var errNotOurs = errors.New("it is no longer the collection Postarr made")
+
 // deleteColl deletes a collection, but only after Plex confirms the thing
-// with that id is a collection of that name.
+// with that id is a collection of that name (errNotOurs when it isn't).
 func (p *plex) deleteColl(ctx context.Context, id, name string) error {
 	var l plexList
 	if err := p.do(ctx, http.MethodGet, "/library/metadata/"+url.PathEscape(id), nil, "", &l); err != nil {
 		return err
 	}
 	if len(l.MediaContainer.Metadata) != 1 || l.MediaContainer.Metadata[0].Type != "collection" || l.MediaContainer.Metadata[0].Title != name {
-		return errors.New("it is no longer the collection Postarr made")
+		return errNotOurs
 	}
 	return p.do(ctx, http.MethodDelete, "/library/collections/"+url.PathEscape(id), nil, "", nil)
 }
@@ -1247,11 +1250,18 @@ func (a *app) runAC(ctx context.Context, apply bool) ([]acRow, []string, error) 
 			if src.failed[m.Set] != "" {
 				row.Do, row.Note = "kept", "its source could not be read"
 			} else if apply {
-				if err := a.plex.deleteColl(ctx, id, m.Name); err != nil {
+				err := a.plex.deleteColl(ctx, id, m.Name)
+				if err != nil {
 					row.Do, row.Note = "kept", err.Error()
 				}
-				// Either way it is no longer ours to look after.
-				a.st.changeAutoColl(func(c *autoCfg) { delete(c.Managed, id) })
+				if err == nil || errors.Is(err, errNotOurs) {
+					// No longer ours to look after.
+					a.st.changeAutoColl(func(c *autoCfg) { delete(c.Managed, id) })
+				} else {
+					// Still there, so it stays ours, to delete another time.
+					row.Do = "failed"
+					row.Note += ". Postarr deletes it the next time the collections are made"
+				}
 			}
 			rows = append(rows, row)
 		}

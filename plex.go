@@ -27,6 +27,7 @@ type plex struct {
 	token string
 	bad   string // why the address can't work, in words; empty when it can
 	c     *http.Client
+	way   way
 
 	mu      sync.Mutex
 	index   map[string]string   // "movie:tmdb:123" or "show:imdb:tt1" -> ratingKey (the first copy)
@@ -40,7 +41,6 @@ type plex struct {
 	read    time.Time
 	status  string // the last problem, in words; empty when all is well
 	reading bool   // a new list is being read behind the scenes
-	gone    bool   // the last call found no way to Plex, however often it tried
 }
 
 func newPlex(base, token string) *plex {
@@ -58,47 +58,12 @@ func newPlex(base, token string) *plex {
 
 func (p *plex) on() bool { return p != nil && p.base != "" && p.token != "" }
 
-// plexWaits is how long a call waits before each new try when there was no way
-// to Plex: it can be out of reach for some seconds while it is busy. (A
-// variable, so a test need not wait as long.)
-var plexWaits = []time.Duration{2 * time.Second, 5 * time.Second}
-
-// do makes a call to Plex, and makes it again when there was no way to Plex.
-// While Plex stays away, only the first call waits for it like that; the ones
-// after it are made once, until one gets through.
+// do makes a call to Plex, and waits out a short time without a way there.
 func (p *plex) do(ctx context.Context, method, path string, body []byte, ctype string, out any) error {
 	if p.bad != "" {
 		return errors.New(p.bad)
 	}
-	var away awayError
-	err := p.once(ctx, method, path, body, ctype, out)
-	p.mu.Lock()
-	gone := p.gone
-	p.mu.Unlock()
-	if !gone {
-		for _, wait := range plexWaits {
-			if !errors.As(err, &away) {
-				break
-			}
-			if end, ok := ctx.Deadline(); ok && time.Until(end) <= wait {
-				return err // no time left for it, which says nothing about Plex
-			}
-			select {
-			case <-ctx.Done():
-				return err
-			case <-time.After(wait):
-			}
-			again := p.once(ctx, method, path, body, ctype, out)
-			if again != nil && ctx.Err() != nil {
-				return err // cut short, so what the try before it found stands
-			}
-			err = again
-		}
-	}
-	p.mu.Lock()
-	p.gone = errors.As(err, &away)
-	p.mu.Unlock()
-	return err
+	return p.way.call(ctx, func() error { return p.once(ctx, method, path, body, ctype, out) })
 }
 
 func (p *plex) once(ctx context.Context, method, path string, body []byte, ctype string, out any) error {
