@@ -310,7 +310,7 @@
     (job.notes || []).forEach(function (t) { top.appendChild(el('p', 'note bad', t)); });
     if (job.at && !job.running) {
       var did = job.apply;
-      top.appendChild(el('p', 'note' + (did ? ' good' : ''), (did ? 'Done at ' : 'Preview at ') + job.at + ': ' +
+      top.appendChild(el('p', 'note' + (!did ? '' : n.failed ? ' bad' : ' good'), (did ? 'Done at ' : 'Preview at ') + job.at + ': ' +
         n.create + (did ? ' made, ' : ' to make, ') + n.update + (did ? ' updated, ' : ' to update, ') + n['delete'] + (did ? ' deleted, ' : ' to delete, ') +
         n.same + ' already right, ' + n.skip + ' skipped' + (n.failed ? ', ' + n.failed + ' failed' : '') + (n.kept ? ', ' + n.kept + ' kept' : '') + '.' +
         (did ? '' : ' Press Apply to Plex to do it.')));

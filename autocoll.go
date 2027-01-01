@@ -1258,9 +1258,9 @@ func (a *app) runAC(ctx context.Context, apply bool) ([]acRow, []string, error) 
 					// No longer ours to look after.
 					a.st.changeAutoColl(func(c *autoCfg) { delete(c.Managed, id) })
 				} else {
-					// Still there, so it stays ours, to delete another time.
+					// Still there, as far as we know, so it stays ours, to try again.
 					row.Do = "failed"
-					row.Note += ". Postarr deletes it the next time the collections are made"
+					row.Note += ". Postarr tries again the next time the collections are made"
 				}
 			}
 			rows = append(rows, row)

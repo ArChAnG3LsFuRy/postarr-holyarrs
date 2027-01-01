@@ -87,8 +87,11 @@ select option { background: #1b1f27; color: #e8eaf0; }
 .chip { font-style: normal; font-weight: 400; font-size: 10px; color: var(--dim); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; margin-left: 6px; vertical-align: 1px; }
 .onplex { color: #4ade80; font-size: 11px; font-weight: 600; margin-left: 8px; }
 .acset .min { width: 50px; flex: none; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; font: inherit; font-size: 12px; }
-.acrows { display: grid; gap: 6px; margin-top: 10px; max-height: 420px; overflow: auto; }
+.acrows { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 10px; max-height: 420px; overflow: auto; }
 .acrows .row, .accard .aclists .row { cursor: default; background: var(--bg); }
+/* A long reason takes more lines; it never pushes out the collection's name. */
+.acrows .row span { flex: none; max-width: 45%; }
+.acrows .row small { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .steps { margin: 0 0 12px; padding-left: 20px; font-size: 13px; line-height: 1.5; }
 .steps li { margin-bottom: 6px; }
 .feedhead { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 4px 0 8px; }

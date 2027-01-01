@@ -159,9 +159,10 @@ func TestOutOfTime(t *testing.T) {
 func TestRetryCutShort(t *testing.T) {
 	quickWaits(t)
 	var calls atomic.Int32
-	hang := true
+	var hang atomic.Bool
+	hang.Store(true)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if n := calls.Add(1); n == 2 && hang {
+		if n := calls.Add(1); n == 2 && hang.Load() {
 			<-r.Context().Done()
 			return
 		} else if n > 2 {
@@ -180,7 +181,7 @@ func TestRetryCutShort(t *testing.T) {
 		t.Fatalf("%v after %d tries", err, calls.Load())
 	}
 	calls.Store(0)
-	hang = false
+	hang.Store(false)
 	if err := p.do(context.Background(), http.MethodGet, "/x", nil, "", nil); err != nil || calls.Load() != 3 {
 		t.Fatalf("the next call: %v after %d tries", err, calls.Load())
 	}
@@ -385,7 +386,7 @@ func TestUnwantedCollection(t *testing.T) {
 			}
 			return rows[0]
 		}
-		if r := run(); r.Do != c.do || (r.Note == "") != (c.do == "delete") {
+		if r := run(); r.Do != c.do || (r.Note == "") != (c.do == "delete") || strings.Contains(r.Note, "Postarr tries again the next time") != c.mine {
 			t.Errorf("%s: %+v", c.name, r)
 		}
 		if _, mine := a.st.autoColl().Managed["50"]; mine != c.mine {
