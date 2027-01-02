@@ -89,6 +89,9 @@ select option { background: #1b1f27; color: #e8eaf0; }
 .acset .min { width: 50px; flex: none; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; font: inherit; font-size: 12px; }
 .acrows { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 10px; max-height: 420px; overflow: auto; }
 .acrows .row, .accard .aclists .row { cursor: default; background: var(--bg); }
+.accard .aclists .row.bad { border-color: #a33; }
+.accard .aclists .row.bad small { color: #f3b0b0; margin: 0 auto; }
+.note[hidden] { display: none; }
 /* A long name, reason or address takes more lines; none pushes out the others. */
 .acrows .row span, .aclists .row span { flex: none; max-width: 45%; white-space: normal; overflow-wrap: anywhere; }
 .acrows .row small, .aclists .row small { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }

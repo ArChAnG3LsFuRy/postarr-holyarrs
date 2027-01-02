@@ -45,6 +45,9 @@ type candidate struct {
 
 var tmdbFile = regexp.MustCompile(`^[A-Za-z0-9]{6,64}\.(jpg|png)$`)
 
+// errNotOnTMDB is TMDB saying it has no such title, or no such page of it.
+var errNotOnTMDB = errors.New("TMDB does not know this title")
+
 func (t *tmdb) get(ctx context.Context, path string, q url.Values, out any) error {
 	if t.key == "" {
 		return errors.New("add your TMDB API key in the plugin's settings")
@@ -74,7 +77,7 @@ func (t *tmdb) get(ctx context.Context, path string, q url.Values, out any) erro
 	case resp.StatusCode == http.StatusUnauthorized:
 		return errors.New("TMDB did not accept the API key")
 	case resp.StatusCode == http.StatusNotFound:
-		return errors.New("TMDB does not know this title")
+		return errNotOnTMDB
 	case resp.StatusCode != http.StatusOK:
 		return fmt.Errorf("TMDB answered %d", resp.StatusCode)
 	}
@@ -190,7 +193,7 @@ func (t *tmdb) seasonImages(ctx context.Context, showID int64, season int, textl
 	q := url.Values{"include_image_language": {t.lang + ",en,null"}}
 	err := t.get(ctx, "/tv/"+strconv.FormatInt(showID, 10)+"/season/"+strconv.Itoa(season)+"/images", q, &res)
 	if err != nil {
-		if err.Error() == "TMDB does not know this title" {
+		if errors.Is(err, errNotOnTMDB) {
 			return nil, nil
 		}
 		return nil, err

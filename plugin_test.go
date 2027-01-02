@@ -568,7 +568,7 @@ func TestAutoCollections(t *testing.T) {
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("collections:\n got %v\nwant %v", got, want)
 	}
-	c := cleanAutoCfg(autoCfg{Sets: map[string]setCfg{"content.genre": {On: true, Min: 9999}, "nonsense": {On: true}},
+	c, _ := cleanAutoCfg(autoCfg{Sets: map[string]setCfg{"content.genre": {On: true, Min: 9999}, "nonsense": {On: true}},
 		Lists: []listCfg{{Name: " A ", Ref: "12"}, {Name: "", Ref: "13"}, {Name: "B", Ref: "http://evil/x"}}})
 	if len(c.Sets) != 1 || c.Sets["content.genre"].Min != 500 || len(c.Lists) != 1 || c.Lists[0].Ref != "mdblist:12" || c.Lists[0].Name != "A" {
 		t.Errorf("choices not cleaned: %+v", c)
@@ -611,9 +611,13 @@ func TestSaveNamesLostLists(t *testing.T) {
 		if (problem != "") != (len(c.lost) > 0) {
 			t.Errorf("%s: the page says %q", c.name, problem)
 		}
-		said, _, _ := strings.Cut(strings.TrimPrefix(problem, "Not saved: "), ". A name can be")
-		if want := "“" + strings.Join(c.lost, "”, “") + "”"; len(c.lost) > 0 && said != want {
-			t.Errorf("%s: the page names %s, want %s", c.name, said, want)
+		if n := strings.Count(problem, " ("); n != len(c.lost) {
+			t.Errorf("%s: %d reasons for %d lists: %s", c.name, n, len(c.lost), problem)
+		}
+		for _, l := range c.lost {
+			if !strings.Contains(problem, "“"+l+"” (") {
+				t.Errorf("%s: the page does not name %s: %s", c.name, l, problem)
+			}
 		}
 	}
 }

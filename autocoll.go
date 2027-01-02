@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -96,15 +98,26 @@ type managed struct {
 type autoCfg struct {
 	Sets    map[string]setCfg  `json:"sets,omitempty"`
 	Lists   []listCfg          `json:"lists,omitempty"`
-	Keep    bool               `json:"keep,omitempty"` // bring them up to date after every full look at the library
+	Keep    bool               `json:"keep,omitempty"`    // bring them up to date after every full look at the library
+	Pending bool               `json:"pending,omitempty"` // chosen, but not applied by the owner yet
 	Managed map[string]managed `json:"managed,omitempty"`
+}
+
+// sameChoices says whether two sets of choices ask for the same collections.
+func sameChoices(a, b autoCfg) bool {
+	for _, d := range setDefs {
+		if on := a.Sets[d.Key].On; on != b.Sets[d.Key].On || (on && minOf(a, d) != minOf(b, d)) {
+			return false
+		}
+	}
+	return slices.Equal(a.Lists, b.Lists)
 }
 
 func (st *store) autoColl() autoCfg {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	c := st.s.AutoColl
-	out := autoCfg{Keep: c.Keep, Sets: map[string]setCfg{}, Managed: map[string]managed{}}
+	out := autoCfg{Keep: c.Keep, Pending: c.Pending, Sets: map[string]setCfg{}, Managed: map[string]managed{}}
 	for k, v := range c.Sets {
 		out.Sets[k] = v
 	}
@@ -130,31 +143,41 @@ func (st *store) changeAutoColl(change func(*autoCfg)) {
 
 var (
 	listRef  = regexp.MustCompile(`^(mdblist|trakt):([0-9]{1,12}|[A-Za-z0-9_.-]{1,80}/[A-Za-z0-9_.-]{1,120})$`)
-	mdbURL   = regexp.MustCompile(`(?i)mdblist\.com/lists/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)`)
-	traktURL = regexp.MustCompile(`(?i)trakt\.tv/users/([A-Za-z0-9_.-]+)/lists/([A-Za-z0-9_.-]+)`)
-	traktNum = regexp.MustCompile(`(?i)trakt\.tv/lists/([0-9]+)`)
+	mdbURL   = regexp.MustCompile(`(?i)mdblist\.com/lists/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:[/?#]|$)`)
+	traktURL = regexp.MustCompile(`(?i)trakt\.tv/users/([A-Za-z0-9_.-]+)/lists/([A-Za-z0-9_.-]+)(?:[/?#]|$)`)
+	traktNum = regexp.MustCompile(`(?i)trakt\.tv/lists/([0-9]+)(?:[/?#]|$)`)
 	onlyNum  = regexp.MustCompile(`^[0-9]{1,12}$`)
+	// Not a list this plugin can read: a number belongs to it, which the
+	// form "user/name" has no place for.
+	mdbOther = regexp.MustCompile(`(?i)mdblist\.com/lists/[^/]+/external/[0-9]`)
+	onlyDots = regexp.MustCompile(`[:/]\.+(/|$)`)
 )
 
 // parseList turns what the owner typed, a list's web address or its number,
-// into a list reference. A bare number is taken as an MDBList list.
+// into a list reference. A bare number is taken as an MDBList list. An address
+// with something in it that can't be read is not taken at all: cut short, it
+// would be the address of another list.
 func parseList(s string) (string, bool) {
 	s = strings.TrimSpace(s)
+	ref := s
 	switch {
-	case listRef.MatchString(s):
-		return s, true
+	case mdbOther.MatchString(s):
+		return "", false
 	case mdbURL.MatchString(s):
 		m := mdbURL.FindStringSubmatch(s)
-		return "mdblist:" + m[1] + "/" + m[2], true
+		ref = "mdblist:" + m[1] + "/" + m[2]
 	case traktURL.MatchString(s):
 		m := traktURL.FindStringSubmatch(s)
-		return "trakt:" + m[1] + "/" + m[2], true
+		ref = "trakt:" + m[1] + "/" + m[2]
 	case traktNum.MatchString(s):
-		return "trakt:" + traktNum.FindStringSubmatch(s)[1], true
+		ref = "trakt:" + traktNum.FindStringSubmatch(s)[1]
 	case onlyNum.MatchString(s):
-		return "mdblist:" + s, true
+		ref = "mdblist:" + s
 	}
-	return "", false
+	if !listRef.MatchString(ref) || onlyDots.MatchString(ref) {
+		return "", false
+	}
+	return ref, true
 }
 
 func listKey(ref string) string {
@@ -162,8 +185,49 @@ func listKey(ref string) string {
 	return "list:" + hex.EncodeToString(sum[:6])
 }
 
-// cleanAutoCfg keeps only what makes sense from a page's answer.
-func cleanAutoCfg(in autoCfg) autoCfg {
+// refusedList is a list that can't be followed, as it was typed, and why.
+type refusedList struct {
+	listCfg
+	Why string `json:"why"`
+}
+
+const mostLists = 40
+
+// takeLists adds lists to the ones already followed, and gives the new ones
+// and those that can't be added.
+func takeLists(have, in []listCfg) (added []listCfg, refused []refusedList) {
+	seen := map[string]string{} // a list -> the name it goes by
+	for _, l := range have {
+		seen[l.Ref] = l.Name
+	}
+	for _, l := range in {
+		ref, ok := parseList(l.Ref)
+		name := strings.TrimSpace(l.Name)
+		why := ""
+		if twin, twice := seen[ref]; name == "" {
+			why = "it has no name"
+		} else if utf8.RuneCountInString(name) > 120 {
+			why = "a name can be up to 120 letters"
+		} else if !ok {
+			why = "the address is not an MDBList or Trakt list"
+		} else if twice {
+			why = "the same list is already here as “" + twin + "”"
+		} else if len(have)+len(added) >= mostLists {
+			why = "there is room for " + strconv.Itoa(mostLists) + " lists"
+		}
+		if why != "" {
+			refused = append(refused, refusedList{l, why})
+			continue
+		}
+		seen[ref] = name
+		added = append(added, listCfg{Name: name, Ref: ref})
+	}
+	return added, refused
+}
+
+// cleanAutoCfg keeps only what makes sense from a page's answer, and says
+// which lists it left out.
+func cleanAutoCfg(in autoCfg) (autoCfg, []refusedList) {
 	out := autoCfg{Keep: in.Keep, Sets: map[string]setCfg{}}
 	for _, d := range setDefs {
 		if c, ok := in.Sets[d.Key]; ok {
@@ -171,17 +235,9 @@ func cleanAutoCfg(in autoCfg) autoCfg {
 			out.Sets[d.Key] = c
 		}
 	}
-	seen := map[string]bool{}
-	for _, l := range in.Lists {
-		ref, ok := parseList(l.Ref)
-		name := strings.TrimSpace(l.Name)
-		if !ok || name == "" || utf8.RuneCountInString(name) > 120 || seen[ref] || len(out.Lists) >= 40 {
-			continue
-		}
-		seen[ref] = true
-		out.Lists = append(out.Lists, listCfg{Name: name, Ref: ref})
-	}
-	return out
+	var refused []refusedList
+	out.Lists, refused = takeLists(nil, in.Lists)
+	return out, refused
 }
 
 // libItem is one movie or show in Plex, with what the sets are built from.
@@ -248,8 +304,8 @@ func readItem(raw json.RawMessage) (libItem, bool) {
 }
 
 type section struct {
-	Key, Kind string
-	Items     []libItem
+	Key, Kind, Title string
+	Items            []libItem
 }
 
 // library reads every movie and show library in full.
@@ -271,7 +327,7 @@ func (p *plex) library(ctx context.Context) ([]section, error) {
 		if err := p.do(ctx, http.MethodGet, "/library/sections/"+url.PathEscape(d.Key)+"/all?includeGuids=1", nil, "", &all); err != nil {
 			return nil, err
 		}
-		s := section{Key: d.Key, Kind: d.Type}
+		s := section{Key: d.Key, Kind: d.Type, Title: d.Title}
 		for _, raw := range all.MediaContainer.Metadata {
 			if it, ok := readItem(raw); ok {
 				s.Items = append(s.Items, it)
@@ -387,17 +443,40 @@ func num64(v any) int64 {
 	return 0
 }
 
+// A list is asked for a page at a time, 1,000 titles to a page, but a service
+// may send fewer than that. So another page is asked for until one has under
+// lastPage titles, or is the same as the one before it.
+const (
+	lastPage  = 100
+	listPages = 100
+)
+
+// Why a list that was asked for is not there to work with. An empty one is
+// not trusted: it would take away the collection made from it.
+var (
+	errNoList    = errors.New("there is no such list, or it is private")
+	errEmptyList = errors.New("it has no movies or shows on it")
+)
+
 func (a *app) mdbList(ctx context.Context, ref string) ([]entry, error) {
 	if mdbKey == "" {
 		return nil, errors.New("needs an MDBList API key")
 	}
 	var out []entry
-	for off := 0; off < 10000; off += 1000 {
+	var last json.RawMessage
+	for page, off := 0, 0; page < listPages; page++ {
 		addr := "https://api.mdblist.com/lists/" + ref + "/items?" + url.Values{"unified": {"true"}, "limit": {"1000"}, "offset": {strconv.Itoa(off)}, "apikey": {mdbKey}}.Encode()
 		var raw json.RawMessage
 		if err := a.more.getJSON(ctx, "MDBList", addr, nil, &raw); err != nil {
 			return nil, err
 		}
+		if raw == nil && page == 0 {
+			return nil, errNoList
+		}
+		if raw == nil || bytes.Equal(raw, last) {
+			break
+		}
+		last = raw
 		var rows []map[string]any
 		if json.Unmarshal(raw, &rows) != nil {
 			// Not one list: an object with a list for movies and one for shows.
@@ -408,11 +487,15 @@ func (a *app) mdbList(ctx context.Context, ref string) ([]entry, error) {
 			if e, ok := groups["error"]; ok {
 				return nil, fmt.Errorf("MDBList said: %s", strings.Trim(string(e), `"`))
 			}
+			known := false
 			for _, g := range groups {
 				var part []map[string]any
 				if json.Unmarshal(g, &part) == nil {
-					rows = append(rows, part...)
+					rows, known = append(rows, part...), true
 				}
+			}
+			if !known {
+				return nil, errors.New("could not read MDBList's answer")
 			}
 		}
 		for _, r := range rows {
@@ -425,9 +508,13 @@ func (a *app) mdbList(ctx context.Context, ref string) ([]entry, error) {
 				out = append(out, e)
 			}
 		}
-		if len(rows) < 1000 {
+		if len(rows) < lastPage {
 			break
 		}
+		off += len(rows)
+	}
+	if len(out) == 0 {
+		return nil, errEmptyList
 	}
 	return out, nil
 }
@@ -443,7 +530,19 @@ func (a *app) traktList(ctx context.Context, ref string) ([]entry, error) {
 	// Trakt sits behind Cloudflare, which turns away a call that names no program.
 	head := map[string]string{"User-Agent": "Postarr/1.0", "trakt-api-version": "2", "trakt-api-key": traktID}
 	var out []entry
-	for page := 1; page <= 20; page++ {
+	var last json.RawMessage
+	for page := 1; page <= listPages; page++ {
+		var raw json.RawMessage
+		if err := a.more.getJSON(ctx, "Trakt", "https://api.trakt.tv"+path+"/items?page="+strconv.Itoa(page)+"&limit=1000", head, &raw); err != nil {
+			return nil, err
+		}
+		if raw == nil && page == 1 {
+			return nil, errNoList
+		}
+		if raw == nil || bytes.Equal(raw, last) {
+			break
+		}
+		last = raw
 		var rows []struct {
 			Type  string `json:"type"`
 			Movie *struct {
@@ -453,8 +552,8 @@ func (a *app) traktList(ctx context.Context, ref string) ([]entry, error) {
 				IDs map[string]any `json:"ids"`
 			} `json:"show"`
 		}
-		if err := a.more.getJSON(ctx, "Trakt", "https://api.trakt.tv"+path+"/items?page="+strconv.Itoa(page)+"&limit=1000", head, &rows); err != nil {
-			return nil, err
+		if json.Unmarshal(raw, &rows) != nil {
+			return nil, errors.New("could not read Trakt's answer")
 		}
 		for _, r := range rows {
 			var ids map[string]any
@@ -470,9 +569,12 @@ func (a *app) traktList(ctx context.Context, ref string) ([]entry, error) {
 			e.IMDb, _ = ids["imdb"].(string)
 			out = append(out, e)
 		}
-		if len(rows) < 1000 {
+		if len(rows) < lastPage {
 			break
 		}
+	}
+	if len(out) == 0 {
+		return nil, errEmptyList
 	}
 	return out, nil
 }
@@ -597,7 +699,9 @@ func (a *app) askFact(ctx context.Context, r factReq) (fact, error) {
 	return f, nil
 }
 
-func (a *app) facts(ctx context.Context, want []factReq, tick func(done, total int)) map[string]fact {
+// facts gives what TMDB says of the titles, and how many of them it gave no
+// answer for, now or before.
+func (a *app) facts(ctx context.Context, want []factReq, tick func(done, total int)) (map[string]fact, int) {
 	frMu.Lock()
 	if acFacts == nil {
 		acFacts = map[string]fact{}
@@ -630,6 +734,9 @@ func (a *app) facts(ctx context.Context, want []factReq, tick func(done, total i
 			for r := range work {
 				f, err := a.askFact(ctx, r)
 				frMu.Lock()
+				if _, old := acFacts[r.key()]; errors.Is(err, errNotOnTMDB) && !old {
+					f, err = fact{At: time.Now().Unix()}, nil // nothing to know, which is an answer too
+				}
 				if err == nil {
 					acFacts[r.key()] = f
 				}
@@ -654,15 +761,17 @@ func (a *app) facts(ctx context.Context, want []factReq, tick func(done, total i
 	if len(todo) > 0 {
 		save()
 	}
-	out := map[string]fact{}
+	out, missing := map[string]fact{}, 0
 	frMu.Lock()
 	for _, r := range want {
 		if f, ok := acFacts[r.key()]; ok {
 			out[r.key()] = f
+		} else {
+			missing++
 		}
 	}
 	frMu.Unlock()
-	return out
+	return out, missing
 }
 
 // top250 is IMDb's Top 250 by IMDb id, read from MDBList once a day.
@@ -706,6 +815,7 @@ type sources struct {
 	facts  map[string]fact           // "movie:603" -> what TMDB says of it
 	awards map[string]award          // by IMDb id
 	failed map[string]string         // sets whose source could not be read, and why
+	partly map[string]bool           // sets not known for every title: nothing is taken out of theirs
 	notes  []string
 }
 
@@ -772,13 +882,14 @@ func build(sec section, cfg autoCfg, src sources) []group {
 	}
 	matches := func(set string, es []entry) []string {
 		var keys []string
-		byIMDb, byTMDB := map[string]string{}, map[int64]string{}
+		// More than one for a title Plex has more than one of.
+		byIMDb, byTMDB := map[string][]string{}, map[int64][]string{}
 		for _, it := range sec.Items {
 			if it.IMDb != "" {
-				byIMDb[it.IMDb] = it.Key
+				byIMDb[it.IMDb] = append(byIMDb[it.IMDb], it.Key)
 			}
 			if it.TMDB > 0 {
-				byTMDB[it.TMDB] = it.Key
+				byTMDB[it.TMDB] = append(byTMDB[it.TMDB], it.Key)
 			}
 		}
 		seen := map[string]bool{}
@@ -786,13 +897,15 @@ func build(sec section, cfg autoCfg, src sources) []group {
 			if e.Kind != "" && e.Kind != sec.Kind {
 				continue
 			}
-			k := byIMDb[e.IMDb]
-			if k == "" && e.Kind == sec.Kind { // a TMDB number means nothing without its kind
-				k = byTMDB[e.TMDB]
+			found := byIMDb[e.IMDb]
+			if e.Kind == sec.Kind { // a TMDB number means nothing without its kind
+				found = append(found[:len(found):len(found)], byTMDB[e.TMDB]...)
 			}
-			if k != "" && !seen[k] {
-				seen[k] = true
-				keys = append(keys, k)
+			for _, k := range found {
+				if !seen[k] {
+					seen[k] = true
+					keys = append(keys, k)
+				}
 			}
 		}
 		return keys
@@ -910,7 +1023,7 @@ func build(sec section, cfg autoCfg, src sources) []group {
 
 // gather reads everything the switched-on sets need from outside Plex.
 func (a *app) gather(ctx context.Context, cfg autoCfg, secs []section, tick func(phase string, done, total int)) sources {
-	src := sources{charts: map[string]map[int64]bool{}, lists: map[string][]entry{}, failed: map[string]string{}}
+	src := sources{charts: map[string]map[int64]bool{}, lists: map[string][]entry{}, failed: map[string]string{}, partly: map[string]bool{}}
 	for _, d := range setDefs {
 		if !cfg.Sets[d.Key].On {
 			continue
@@ -936,6 +1049,9 @@ func (a *app) gather(ctx context.Context, cfg autoCfg, secs []section, tick func
 					for _, r := range res.Results {
 						ids[r.ID] = true
 					}
+				}
+				if len(ids) == 0 && src.failed[d.Key] == "" {
+					src.failed[d.Key] = "TMDB sent an empty chart"
 				}
 				src.charts[d.Key+"|"+kind] = ids
 			}
@@ -986,7 +1102,14 @@ func (a *app) gather(ctx context.Context, cfg autoCfg, secs []section, tick func
 				}
 			}
 		}
-		src.facts = a.facts(ctx, want, func(done, total int) { tick("Asking TMDB about each title (only the first time)", done, total) })
+		missing := 0
+		src.facts, missing = a.facts(ctx, want, func(done, total int) { tick("Asking TMDB about each title (only the first time)", done, total) })
+		if missing > 0 {
+			for k := range factSets {
+				src.partly[k] = cfg.Sets[k].On
+			}
+			src.notes = append(src.notes, "TMDB did not answer for "+strconv.Itoa(missing)+" titles, so nothing is taken out of the collections made from what it says (franchises, languages, networks, streaming) this time.")
+		}
 		if ctx.Err() != nil {
 			for k := range factSets {
 				if cfg.Sets[k].On {
@@ -1018,6 +1141,9 @@ func (a *app) gather(ctx context.Context, cfg autoCfg, secs []section, tick func
 			aw := a.awards(ctx, id)
 			if aw.At == 0 {
 				unknown++
+				for _, k := range []string{"award.oscar_winners", "award.oscar_nominees", "award.emmy_winners"} {
+					src.partly[k] = cfg.Sets[k].On
+				}
 				continue
 			}
 			src.awards[id] = aw
@@ -1026,7 +1152,7 @@ func (a *app) gather(ctx context.Context, cfg autoCfg, secs []section, tick func
 			}
 		}
 		if unknown > 0 {
-			src.notes = append(src.notes, strconv.Itoa(unknown)+" titles have not been checked for awards yet: OMDb's free key allows about 1,000 lookups a day, so the award collections fill in over the next runs.")
+			src.notes = append(src.notes, strconv.Itoa(unknown)+" titles have not been checked for awards yet: OMDb's free key allows about 1,000 lookups a day, so the award collections fill in over the next runs. Nothing is taken out of them until then.")
 		}
 	}
 	for _, l := range cfg.Lists {
@@ -1065,9 +1191,26 @@ type acState struct {
 }
 
 var (
-	acMu sync.Mutex
-	ac   acState
+	acMu    sync.Mutex
+	ac      acState
+	acStale bool // the choices changed while a preview of the old ones was going
 )
+
+// previewed says whether the last thing done was a preview that went well: an
+// apply only ever does what the owner has just been shown.
+func (s acState) previewed() bool { return !s.Running && !s.Apply && s.At != "" && s.Err == "" }
+
+// acForget drops what the page shows of the last run, once the choices it was
+// made from have changed.
+func acForget() {
+	acMu.Lock()
+	defer acMu.Unlock()
+	if ac.Running {
+		acStale = true
+	} else {
+		ac = acState{}
+	}
+}
 
 func acGet() acState {
 	acMu.Lock()
@@ -1083,6 +1226,7 @@ func (a *app) startAC(apply bool) bool {
 		return false
 	}
 	ac = acState{Running: true, Apply: apply, Phase: "Reading the Plex library"}
+	acStale = false
 	acMu.Unlock()
 	go func() {
 		base := a.ctx
@@ -1098,6 +1242,9 @@ func (a *app) startAC(apply bool) bool {
 		if err != nil {
 			ac.Err = err.Error()
 			log.Printf("automatic collections: %v", err)
+		}
+		if acStale && !apply {
+			ac = acState{}
 		}
 		acMu.Unlock()
 		// The Collections page should show what is there now.
@@ -1117,6 +1264,19 @@ func setLabel(set string) string {
 	return "Followed list"
 }
 
+// collsIn gives the collections Plex has in a library, by id.
+func (p *plex) collsIn(ctx context.Context, sec string) (map[string]string, error) {
+	var have plexList
+	if err := p.do(ctx, http.MethodGet, "/library/sections/"+url.PathEscape(sec)+"/collections", nil, "", &have); err != nil {
+		return nil, err
+	}
+	title := map[string]string{}
+	for _, m := range have.MediaContainer.Metadata {
+		title[m.RatingKey] = m.Title
+	}
+	return title, nil
+}
+
 func (a *app) runAC(ctx context.Context, apply bool) ([]acRow, []string, error) {
 	tick := func(phase string, done, total int) {
 		acMu.Lock()
@@ -1130,8 +1290,16 @@ func (a *app) runAC(ctx context.Context, apply bool) ([]acRow, []string, error) 
 	}
 	src := a.gather(ctx, cfg, secs, tick)
 	var notes []string
+	listName := map[string]string{}
+	for _, l := range cfg.Lists {
+		listName[listKey(l.Ref)] = "“" + l.Name + "”"
+	}
 	for k, why := range src.failed {
-		notes = append(notes, setLabel(k)+" could not be worked out ("+why+"), so its collections were left as they are.")
+		if n := listName[k]; n != "" {
+			notes = append(notes, n+" could not be worked out ("+why+"), so a collection made from it stays as it was.")
+		} else {
+			notes = append(notes, setLabel(k)+" could not be worked out ("+why+"), so its collections were left as they are.")
+		}
 	}
 	sort.Strings(notes)
 	notes = append(notes, src.notes...)
@@ -1147,26 +1315,45 @@ func (a *app) runAC(ctx context.Context, apply bool) ([]acRow, []string, error) 
 	for i, s := range secs {
 		wanted[i] = build(s, cfg, src)
 		total += len(wanted[i])
+		for _, g := range wanted[i] {
+			delete(listName, g.Set)
+		}
+	}
+	for _, l := range cfg.Lists {
+		if k := listKey(l.Ref); listName[k] != "" && src.failed[k] == "" {
+			notes = append(notes, listName[k]+" has none of the titles in your Plex on it, so there is nothing to make a collection of.")
+		}
 	}
 	done := 0
 	for i, sec := range secs {
 		// What Plex has in this library now.
-		var have plexList
-		if err := a.plex.do(ctx, http.MethodGet, "/library/sections/"+url.PathEscape(sec.Key)+"/collections", nil, "", &have); err != nil {
+		title, err := a.plex.collsIn(ctx, sec.Key)
+		if err != nil {
 			return rows, notes, err
 		}
-		title := map[string]string{} // by id
-		taken := map[string]bool{}   // names in use, lower case
-		for _, m := range have.MediaContainer.Metadata {
-			title[m.RatingKey] = m.Title
-			taken[strings.ToLower(m.Title)] = true
-		}
-		// Ours, by set and name.
-		mine := map[string]string{}
+		// Ours, by set and name. In order, so that two runs go the same way.
+		var ids []string
 		for id, m := range cfg.Managed {
-			if m.Section != sec.Key {
-				continue
+			if m.Section == sec.Key {
+				ids = append(ids, id)
 			}
+		}
+		sort.Slice(ids, func(i, j int) bool {
+			if a, b := cfg.Managed[ids[i]].Name, cfg.Managed[ids[j]].Name; a != b {
+				return a < b
+			}
+			return ids[i] < ids[j]
+		})
+		if len(sec.Items) == 0 {
+			// It can look empty while the drive it is on is away.
+			if len(ids) > 0 {
+				notes = append(notes, "Plex shows the library “"+sec.Title+"” as empty, so its collections were left as they are.")
+			}
+			continue
+		}
+		mine := map[string]string{}
+		for _, id := range ids {
+			m := cfg.Managed[id]
 			if _, there := title[id]; !there {
 				// Deleted in Plex by hand: forget it, and make it again if still wanted.
 				if apply {
@@ -1174,9 +1361,56 @@ func (a *app) runAC(ctx context.Context, apply bool) ([]acRow, []string, error) 
 				}
 				continue
 			}
-			mine[m.Set+"\x00"+strings.ToLower(m.Name)] = id
+			if k := m.Set + "\x00" + strings.ToLower(m.Name); mine[k] == "" {
+				mine[k] = id
+			}
 		}
 		used := map[string]bool{}
+		for _, g := range wanted[i] {
+			if id := mine[g.Set+"\x00"+strings.ToLower(g.Name)]; id != "" {
+				used[id] = true
+			}
+		}
+		// First ours that are no longer wanted, so that their names are free.
+		for _, id := range ids {
+			m := cfg.Managed[id]
+			if used[id] || title[id] == "" {
+				continue
+			}
+			row := acRow{Name: m.Name, Set: setLabel(m.Set), Kind: sec.Kind, Do: "delete"}
+			if src.failed[m.Set] != "" {
+				row.Do, row.Note = "kept", "its source could not be read"
+			} else if src.partly[m.Set] {
+				row.Do, row.Note = "kept", "its source did not answer for every title"
+			} else if apply {
+				err := a.plex.deleteColl(ctx, id, m.Name)
+				if err != nil {
+					row.Do, row.Note = "kept", err.Error()
+				}
+				if err == nil || errors.Is(err, errNotOurs) {
+					// No longer ours to look after.
+					a.st.changeAutoColl(func(c *autoCfg) { delete(c.Managed, id) })
+				} else {
+					// Still there, as far as we know, so it stays ours, to try again.
+					row.Do = "failed"
+					row.Note += ". Postarr tries again the next time the collections are made"
+				}
+			} else if title[id] != m.Name {
+				row.Do, row.Note = "kept", errNotOurs.Error()
+			}
+			if row.Do == "delete" {
+				delete(title, id)
+			}
+			rows = append(rows, row)
+		}
+		taken := map[string]string{} // names in use, lower case, and why that one can't be had
+		for id, t := range title {
+			why := "you already have a collection with this name"
+			if _, ours := cfg.Managed[id]; ours {
+				why = "another of these collections has this name"
+			}
+			taken[strings.ToLower(t)] = why
+		}
 		for _, g := range wanted[i] {
 			done++
 			tick("Working through the collections", done, total)
@@ -1186,22 +1420,31 @@ func (a *app) runAC(ctx context.Context, apply bool) ([]acRow, []string, error) 
 			row := acRow{Name: g.Name, Set: setLabel(g.Set), Kind: sec.Kind, Count: len(g.Keys)}
 			id := mine[g.Set+"\x00"+strings.ToLower(g.Name)]
 			switch {
-			case id == "" && taken[strings.ToLower(g.Name)]:
-				row.Do, row.Note = "skip", "you already have a collection with this name"
+			case id == "" && taken[strings.ToLower(g.Name)] != "":
+				row.Do, row.Note = "skip", taken[strings.ToLower(g.Name)]
 			case id == "":
 				row.Do = "create"
+				taken[strings.ToLower(g.Name)] = "another of these collections has this name"
 				if apply {
 					newID, err := a.plex.createColl(ctx, machine, sec, g.Name, g.Keys)
+					if newID == "" {
+						// Plex may have made it without managing to say so. Then it is
+						// there now, and wasn't a moment ago.
+						now, _ := a.plex.collsIn(ctx, sec.Key)
+						for k, t := range now {
+							if _, before := title[k]; t == g.Name && !before {
+								newID = k
+							}
+						}
+					}
 					if newID != "" {
 						a.st.changeAutoColl(func(c *autoCfg) { c.Managed[newID] = managed{Set: g.Set, Name: g.Name, Section: sec.Key} })
-						taken[strings.ToLower(g.Name)] = true
 					}
 					if err != nil {
 						row.Do, row.Note = "failed", err.Error()
 					}
 				}
 			default:
-				used[id] = true
 				now, err := a.plex.collKeys(ctx, id)
 				if err != nil {
 					row.Do, row.Note = "failed", err.Error()
@@ -1219,7 +1462,7 @@ func (a *app) runAC(ctx context.Context, apply bool) ([]acRow, []string, error) 
 					}
 				}
 				for _, k := range now {
-					if !want[k] {
+					if !want[k] && !src.partly[g.Set] {
 						drop = append(drop, k)
 					}
 				}
@@ -1242,30 +1485,6 @@ func (a *app) runAC(ctx context.Context, apply bool) ([]acRow, []string, error) 
 			}
 			rows = append(rows, row)
 		}
-		// Ours that are no longer wanted.
-		for id, m := range cfg.Managed {
-			if m.Section != sec.Key || used[id] || title[id] == "" {
-				continue
-			}
-			row := acRow{Name: m.Name, Set: setLabel(m.Set), Kind: sec.Kind, Do: "delete"}
-			if src.failed[m.Set] != "" {
-				row.Do, row.Note = "kept", "its source could not be read"
-			} else if apply {
-				err := a.plex.deleteColl(ctx, id, m.Name)
-				if err != nil {
-					row.Do, row.Note = "kept", err.Error()
-				}
-				if err == nil || errors.Is(err, errNotOurs) {
-					// No longer ours to look after.
-					a.st.changeAutoColl(func(c *autoCfg) { delete(c.Managed, id) })
-				} else {
-					// Still there, as far as we know, so it stays ours, to try again.
-					row.Do = "failed"
-					row.Note += ". Postarr tries again the next time the collections are made"
-				}
-			}
-			rows = append(rows, row)
-		}
 	}
 	return rows, notes, nil
 }
@@ -1276,7 +1495,8 @@ func (a *app) acKeep() {
 	if !a.plex.on() {
 		return
 	}
-	if cfg := a.st.autoColl(); cfg.Keep && len(cfg.Managed) > 0 {
+	// Not with choices the owner hasn't seen a preview of and applied.
+	if cfg := a.st.autoColl(); cfg.Keep && !cfg.Pending && len(cfg.Managed) > 0 {
 		a.startAC(true)
 	}
 }
@@ -1305,7 +1525,7 @@ func (a *app) acView(saved bool, problem string) map[string]any {
 		lists = []listCfg{}
 	}
 	out := map[string]any{"view": "acoll", "plex_on": a.plex.on(), "sets": sets, "lists": lists, "keep": cfg.Keep,
-		"managed": len(cfg.Managed), "job": acGet(), "saved": saved, "has_mdb": mdbKey != "", "has_trakt": traktID != ""}
+		"pending": cfg.Pending, "managed": len(cfg.Managed), "job": acGet(), "saved": saved, "has_mdb": mdbKey != "", "has_trakt": traktID != ""}
 	if problem != "" {
 		out["error"] = problem
 	}

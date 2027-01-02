@@ -354,7 +354,7 @@ func TestUnwantedCollection(t *testing.T) {
 		case r.URL.Path == "/library/sections/1/collections", r.URL.Path == "/library/metadata/50":
 			_, _ = io.WriteString(w, coll)
 		case r.URL.Path == "/library/sections/1/all":
-			_, _ = io.WriteString(w, `{"MediaContainer":{"Metadata":[]}}`)
+			_, _ = io.WriteString(w, `{"MediaContainer":{"Metadata":[{"ratingKey":"1","title":"Heat"}]}}`)
 		default:
 			t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
 		}

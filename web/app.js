@@ -244,7 +244,7 @@
   }
 
   function acoll() {
-    var job = D.job || {}, sets = D.sets || [], lists = (D.lists || []).slice();
+    var job = D.job || {}, sets = D.sets || [], lists = (D.lists || []).slice(), refused = (D.refused || []).slice();
     var head = el('header');
     var b = el('button', 'plain', '← Back');
     b.onclick = function () { go('index.html' + location.hash); };
@@ -275,7 +275,7 @@
     }
 
     // The top card: what this is, and the three buttons.
-    var top = card('Collections built for you on Plex', 'Tick the sets you want, then Preview changes to see exactly what would be made, updated or deleted. Nothing changes in Plex until you press Apply to Plex. Postarr only ever changes or deletes collections it made itself (' + (D.managed || 0) + ' so far); a collection of your own with the same name is left alone.');
+    var top = card('Collections built for you on Plex', 'Tick the sets you want and press Save choices, then Preview changes to see exactly what would be made, updated or deleted. Nothing you choose here changes Plex until you press Apply to Plex. Postarr only ever changes or deletes collections it made itself (' + (D.managed || 0) + ' so far); a collection of your own with the same name is left alone.');
     var keepL = tick('Keep them up to date after every library scan (charts change, new titles arrive)', '', D.keep);
     var keep = keepL.box;
     top.appendChild(keepL);
@@ -283,8 +283,12 @@
     var bar = el('div', 'acbar');
     var save = el('button', 'plain', 'Save choices');
     save.onclick = function () {
+      // What is still in the boxes counts too, and so does what was turned down
+      // before: it is then named again rather than lost.
+      if (!addTyped()) return;
+      var all = lists.concat(refused.map(function (l) { return { name: l.name, ref: l.ref }; }));
       var s = sets.map(function (x) { return (boxes[x.key].checked ? '1' : '0') + '.' + (parseInt(mins[x.key].value, 10) || x.min); }).join('_');
-      var code = lists.length ? btoa(unescape(encodeURIComponent(JSON.stringify(lists)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') : '';
+      var code = all.length ? btoa(unescape(encodeURIComponent(JSON.stringify(all)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') : '';
       go('acsave~' + s + '~' + (keep.checked ? '1' : '0') + '~x' + code + '.html' + location.hash);
     };
     var prev = el('button', 'plain', 'Preview changes');
@@ -299,7 +303,18 @@
     prev.disabled = save.disabled = !!job.running;
     bar.append(save, prev, apply);
     top.appendChild(bar);
-    if (D.saved) top.appendChild(el('p', 'note good', 'Saved. Nothing in Plex has changed yet: use Preview changes, then Apply to Plex.'));
+    var unsaved = el('p', 'note', 'Not saved yet: press Save choices, then Preview changes.');
+    unsaved.hidden = true;
+    top.appendChild(unsaved);
+    // A preview is of the saved choices, so it waits until these are.
+    function changed() {
+      unsaved.hidden = false;
+      prev.disabled = apply.disabled = true;
+      prev.title = apply.title = 'Save your choices first';
+    }
+    var old = D.keep && D.pending ? ' Until then your collections are not kept up to date either.' : '';
+    if (D.saved) top.appendChild(el('p', 'note good', (D.error ? 'The rest is saved.' : 'Saved.') + (D.pending ? ' Nothing in Plex has changed yet: use Preview changes, then Apply to Plex.' + old : '')));
+    else if (old && !job.running) top.appendChild(el('p', 'note', 'Your new choices are saved but not in Plex yet: use Preview changes, then Apply to Plex.' + old));
     if (job.running) {
       var pct = job.total ? ' (' + job.done + ' of ' + job.total + ')' : '';
       top.appendChild(el('p', 'note good', (job.apply ? 'Updating Plex: ' : 'Preview: ') + (job.phase || 'working') + pct + '…'));
@@ -336,17 +351,26 @@
     var listBox = el('div', 'aclists');
     function showLists() {
       while (listBox.firstChild) listBox.removeChild(listBox.firstChild);
-      if (!lists.length) listBox.appendChild(el('p', 'hint', 'None yet.'));
+      if (!lists.length && !refused.length) listBox.appendChild(el('p', 'hint', 'None yet.'));
       lists.forEach(function (l, i) {
         var r = el('div', 'row');
         r.append(el('span', '', l.name), el('small', '', l.ref));
         var x = el('button', 'plain', 'Remove');
-        x.onclick = function () { lists.splice(i, 1); showLists(); };
+        x.onclick = function () { lists.splice(i, 1); changed(); showLists(); };
         r.appendChild(x);
         listBox.appendChild(r);
       });
+      refused.forEach(function (l, i) {
+        var r = el('div', 'row bad');
+        r.append(el('span', '', l.name || '(no name)'), el('small', '', l.ref + (l.why ? ' · not saved: ' + l.why : '')));
+        var fix = el('button', 'plain', 'Edit');
+        fix.onclick = function () { edit(i); nameIn.focus(); };
+        var x = el('button', 'plain', 'Remove');
+        x.onclick = function () { refused.splice(i, 1); showLists(); };
+        r.append(fix, x);
+        listBox.appendChild(r);
+      });
     }
-    showLists();
     own.appendChild(listBox);
     var add = el('div', 'acadd');
     var nameIn = el('input');
@@ -356,15 +380,38 @@
     refIn.type = 'text';
     refIn.placeholder = 'https://mdblist.com/lists/… or https://trakt.tv/users/…/lists/…';
     var addBtn = el('button', 'plain', '+ Add a collection');
-    addBtn.onclick = function () {
+    var half = el('p', 'note bad', 'A collection needs both a name and the address of its list.');
+    half.hidden = true;
+    // Adds what is in the boxes; false when only one of them is filled in.
+    function addTyped() {
       var nm = nameIn.value.trim(), r = refIn.value.trim();
-      if (!nm || !r) return;
-      lists.push({ name: nm, ref: r });
-      nameIn.value = refIn.value = '';
+      half.hidden = !nm === !r;
+      if (!half.hidden) {
+        (nm ? refIn : nameIn).focus();
+        return false;
+      }
+      if (nm) {
+        lists.push({ name: nm, ref: r });
+        nameIn.value = refIn.value = '';
+        changed();
+        showLists();
+      }
+      return true;
+    }
+    // Puts a list that was turned down back in the boxes; what is in them already takes its place.
+    function edit(i) {
+      var l = refused[i], was = { name: nameIn.value.trim(), ref: refIn.value.trim() };
+      if (was.name || was.ref) refused.splice(i, 1, was); else refused.splice(i, 1);
+      nameIn.value = l.name;
+      refIn.value = l.ref;
       showLists();
-    };
+    }
+    addBtn.onclick = addTyped;
+    nameIn.onkeydown = refIn.onkeydown = function (e) { if (e.key === 'Enter') addTyped(); };
     add.append(nameIn, refIn, addBtn);
-    own.appendChild(add);
+    own.append(add, half);
+    if (refused.length) edit(0);
+    showLists();
 
     // One card per group of sets, two to a row.
     var needs = { mdblist: 'needs an MDBList API key in the plugin’s settings', omdb: 'needs an OMDb API key in the plugin’s settings' };
@@ -398,6 +445,9 @@
       grid.appendChild(row);
     });
     app.appendChild(el('p', 'hint', 'The number beside a set is the fewest titles a collection needs before it is made. Remember to press Save choices after changing anything.'));
+    app.addEventListener('input', changed);
+    // The page is opened again every few seconds while Postarr is busy, which would lose anything filled in.
+    if (job.running) Array.prototype.forEach.call(app.querySelectorAll('.accard input, .aclists button, .acadd button'), function (x) { x.disabled = true; });
   }
 
   function cpick() {
@@ -804,6 +854,7 @@
       'Taking a collection over means this plugin may update or delete it, as the app could. Nothing happens to them until you open Auto collections, press Preview changes and then Apply to Plex. “Keep them up to date” is left off.' +
       (p.foreign ? ' ' + p.foreign + ' collections the app made are of a kind this plugin does not make; they stay untouched.' : ''), true);
     names(top, p.nomatch_n, p.nomatch || [], 'titles are not in HolyArrs’ library and are skipped');
+    names(top, (p.nolist || []).length, p.nolist || [], 'followed lists can’t be brought over; their collections in Plex stay untouched');
     names(top, p.nofetch_n, p.nofetch || [], 'posters came from somewhere this plugin cannot fetch again (uploaded, taken from Plex, or made by the app), so those titles are left exactly as they are');
     var bar = el('div', 'acbar');
     if (D.done) {

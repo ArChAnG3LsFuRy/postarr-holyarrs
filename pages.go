@@ -357,27 +357,25 @@ func (a *app) view(ctx context.Context, name string, args []string) map[string]a
 		if raw, err := base64.RawURLEncoding.DecodeString(args[2][1:]); err != nil || (len(raw) > 0 && json.Unmarshal(raw, &in.Lists) != nil) {
 			return a.acView(false, "Could not read your choices.")
 		}
-		asked := in.Lists
-		in = cleanAutoCfg(in)
-		a.st.changeAutoColl(func(c *autoCfg) { c.Sets, c.Lists, c.Keep = in.Sets, in.Lists, in.Keep })
-		kept := map[listCfg]bool{}
-		for _, l := range in.Lists {
-			kept[l] = true
-		}
-		var lost []string
-		for _, l := range asked {
-			ref, _ := parseList(l.Ref)
-			k := listCfg{Name: strings.TrimSpace(l.Name), Ref: ref}
-			if !kept[k] {
-				lost = append(lost, "“"+l.Name+"”")
+		in, refused := cleanAutoCfg(in)
+		a.st.changeAutoColl(func(c *autoCfg) {
+			if !sameChoices(*c, in) {
+				c.Pending = true
+				acForget()
 			}
-			delete(kept, k)
-		}
+			c.Sets, c.Lists, c.Keep = in.Sets, in.Lists, in.Keep
+		})
 		problem := ""
-		if len(lost) > 0 {
-			problem = "Not saved: " + strings.Join(lost, ", ") + ". A name can be up to 120 letters, the address must be an MDBList or Trakt list, each list once, 40 at most."
+		if len(refused) > 0 {
+			var lost []string
+			for _, l := range refused {
+				lost = append(lost, "“"+l.Name+"” ("+l.Why+")")
+			}
+			problem = "Not saved: " + strings.Join(lost, ", ") + "."
 		}
-		return a.acView(true, problem)
+		out := a.acView(true, problem)
+		out["refused"] = refused // to be put right, and not typed again
+		return out
 
 	case "acrun":
 		if len(args) != 1 || (args[0] != "preview" && args[0] != "apply") {
@@ -386,7 +384,14 @@ func (a *app) view(ctx context.Context, name string, args []string) map[string]a
 		if !a.plex.on() {
 			return a.acView(false, "Add your Plex address and token in the plugin's settings first.")
 		}
-		a.startAC(args[0] == "apply")
+		apply := args[0] == "apply"
+		if job := acGet(); apply && !job.Running {
+			if !job.previewed() {
+				return a.acView(false, "Press Preview changes first: Apply to Plex does what the last preview shows.")
+			}
+			a.st.changeAutoColl(func(c *autoCfg) { c.Pending = false })
+		}
+		a.startAC(apply)
 		return a.acView(false, "")
 
 	case "badges":
@@ -857,8 +862,8 @@ var collKey = regexp.MustCompile(`^[0-9]{1,12}$`)
 // collTMDB finds the TMDB film series a Plex collection stands for, by asking
 // which series its movies belong to. 0 means it is not a film series.
 func (a *app) collTMDB(ctx context.Context, key string) (int64, error) {
-	if c := a.st.coll(key); c.TMDB != 0 {
-		return max(c.TMDB, 0), nil
+	if c := a.st.coll(key); c.TMDB > 0 {
+		return c.TMDB, nil
 	}
 	ids, err := a.plex.memberIDs(ctx, key)
 	if err != nil {
@@ -881,12 +886,13 @@ func (a *app) collTMDB(ctx context.Context, key string) (int64, error) {
 			}
 		}
 	}
-	c := a.st.coll(key)
-	c.TMDB = best
-	if best == 0 {
-		c.TMDB = -1 // looked, and it is not a film series
+	// Only a find is remembered: what is in a collection changes, and the
+	// library may not have been read yet.
+	if best > 0 {
+		c := a.st.coll(key)
+		c.TMDB = best
+		a.st.setColl(key, c)
 	}
-	a.st.setColl(key, c)
 	return best, nil
 }
 

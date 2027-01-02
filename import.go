@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -213,6 +214,7 @@ type importPlan struct {
 	BadgesOn   int      `json:"badges_on"`
 	Sets       int      `json:"sets"`    // collection sets switched on
 	Lists      int      `json:"lists"`   // followed lists
+	NoList     []string `json:"nolist"`  // followed lists that can't be brought over, and why
 	Managed    int      `json:"managed"` // collections in Plex taken over from the app
 	Foreign    int      `json:"foreign"` // collections the app made that stay the app's
 }
@@ -358,15 +360,32 @@ func (a *app) importRun(ctx context.Context, what importWhat, apply bool) (impor
 			}
 		}
 		custom := map[string]string{} // the app's id for a list -> this plugin's set key for it
+		names := map[string]string{}  // a list followed here -> its name
+		for _, l := range cfg.Lists {
+			names[l.Ref] = l.Name
+		}
 		for _, c := range x.AutoCollections.Custom {
 			if !c.Enabled || (c.Source != "mdblist" && c.Source != "trakt") {
 				continue
 			}
+			name := strings.TrimSpace(c.Name)
 			ref, ok := parseList(c.ListRef)
-			if !ok || !strings.HasPrefix(ref, c.Source+":") || strings.TrimSpace(c.Name) == "" {
+			if ok && !strings.HasPrefix(ref, c.Source+":") {
+				ref, c.ListRef = "", "" // a number, but one of the other service's
+			}
+			if ref != "" && strings.EqualFold(names[ref], name) {
+				custom[c.ID] = listKey(ref) // followed here already
 				continue
 			}
-			lists = append(lists, listCfg{Name: strings.TrimSpace(c.Name), Ref: ref})
+			added, refused := takeLists(slices.Concat(cfg.Lists, lists), []listCfg{{Name: name, Ref: c.ListRef}})
+			if len(refused) > 0 {
+				// Its collection stays the app's: taken over, it would be
+				// deleted as one no list asks for.
+				p.NoList = append(p.NoList, "“"+name+"” ("+refused[0].Why+")")
+				continue
+			}
+			lists = append(lists, added...)
+			names[ref] = name
 			custom[c.ID] = listKey(ref)
 		}
 		p.Lists = len(lists)
@@ -417,15 +436,11 @@ func (a *app) importRun(ctx context.Context, what importWhat, apply bool) (impor
 			for k, c := range sets {
 				s.AutoColl.Sets[k] = c
 			}
-			seen := map[string]bool{}
-			for _, l := range s.AutoColl.Lists {
-				seen[l.Ref] = true
-			}
-			for _, l := range lists {
-				if !seen[l.Ref] && len(s.AutoColl.Lists) < 40 {
-					seen[l.Ref] = true
-					s.AutoColl.Lists = append(s.AutoColl.Lists, l)
-				}
+			added, _ := takeLists(s.AutoColl.Lists, lists)
+			s.AutoColl.Lists = append(s.AutoColl.Lists, added...)
+			if len(sets)+len(added)+len(mine) > 0 {
+				s.AutoColl.Pending = true
+				acForget()
 			}
 			if s.AutoColl.Managed == nil {
 				s.AutoColl.Managed = map[string]managed{}
