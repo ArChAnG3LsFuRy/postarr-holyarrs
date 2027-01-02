@@ -1238,7 +1238,7 @@ func (a *app) startAC(apply bool) bool {
 		rows, notes, err := a.runAC(ctx, apply)
 		acMu.Lock()
 		ac.Running, ac.Rows, ac.Notes, ac.Phase = false, rows, notes, ""
-		ac.At = time.Now().Format("15:04")
+		ac.At = time.Now().UTC().Format(time.RFC3339) // shown in the time of whoever looks
 		if err != nil {
 			ac.Err = err.Error()
 			log.Printf("automatic collections: %v", err)

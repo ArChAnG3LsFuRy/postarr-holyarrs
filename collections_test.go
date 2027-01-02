@@ -342,8 +342,13 @@ func TestCollectionsFromStartToEnd(t *testing.T) {
 	save(a, map[string]int{"content.genre": 1, "time.decade": 1}, false)
 	both(t, a, p)
 	wantPlex(t, p, "1990s: 3; Horror: 1 2")
-	if r := both(t, a, p); rowsSaid(r) != "same Horror +0 -0, skip 1990s +0 -0" {
+	r := both(t, a, p)
+	if rowsSaid(r) != "same Horror +0 -0, skip 1990s +0 -0" {
 		t.Errorf("a second go: %s", rowsSaid(r))
+	}
+	// A whole time, not one of the clock HolyArrs runs by, for the page to show as the reader's own.
+	if at, err := time.Parse(time.RFC3339, r.At); err != nil || time.Since(at).Abs() > time.Minute {
+		t.Errorf("the time it was done: %q %v", r.At, err)
 	}
 	p.set(func() {
 		p.items["1"] = []string{film("2", "Two", 12, `,"Genre":[{"tag":"Horror"}]`), film("3", "Three", 13, `,"Genre":[{"tag":"Horror"}]`)}

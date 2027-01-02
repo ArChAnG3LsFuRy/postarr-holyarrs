@@ -325,7 +325,7 @@
     (job.notes || []).forEach(function (t) { top.appendChild(el('p', 'note bad', t)); });
     if (job.at && !job.running) {
       var did = job.apply;
-      top.appendChild(el('p', 'note' + (!did ? '' : job.err || n.failed ? ' bad' : ' good'), (did ? 'Done at ' : 'Preview at ') + job.at + ': ' +
+      top.appendChild(el('p', 'note' + (!did ? '' : job.err || n.failed ? ' bad' : ' good'), (did ? 'Done at ' : 'Preview at ') + new Date(job.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + ': ' +
         n.create + (did ? ' made, ' : ' to make, ') + n.update + (did ? ' updated, ' : ' to update, ') + n['delete'] + (did ? ' deleted, ' : ' to delete, ') +
         n.same + ' already right, ' + n.skip + ' skipped' + (n.failed ? ', ' + n.failed + ' failed' : '') + (n.kept ? ', ' + n.kept + ' kept' : '') + '.' +
         (did || job.err ? '' : ' Press Apply to Plex to do it.')));
