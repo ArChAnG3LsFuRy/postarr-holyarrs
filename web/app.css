@@ -9,7 +9,7 @@ h2 { font-size: 18px; margin: 0; flex: 1; min-width: 0; overflow: hidden; text-o
 .tabs button.on { background: var(--accent); color: #fff; }
 input[type=search] { flex: 1; min-width: 160px; max-width: 360px; background: var(--card); border: 1px solid var(--line); color: var(--text); border-radius: 10px; padding: 8px 12px; font: inherit; }
 .note { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; color: var(--dim); margin: 0 0 14px; }
-.note.bad { border-color: #a33; color: #f3b0b0; }
+.note.bad { border-color: #a33; color: #f3b0b0; overflow-wrap: anywhere; }
 .note.good { border-color: #2c8a52; color: #a9e8c2; }
 .list { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; }
 .row { display: flex; justify-content: space-between; gap: 10px; align-items: center; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; cursor: pointer; text-align: left; color: inherit; font: inherit; }
@@ -92,6 +92,11 @@ select option { background: #1b1f27; color: #e8eaf0; }
 /* A long name, reason or address takes more lines; none pushes out the others. */
 .acrows .row span, .aclists .row span { flex: none; max-width: 45%; white-space: normal; overflow-wrap: anywhere; }
 .acrows .row small, .aclists .row small { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 480px) {
+  .aclists .row { flex-wrap: wrap; }
+  .aclists .row span { flex: 1 1 0; min-width: 0; max-width: none; }
+  .aclists .row small { order: 1; flex-basis: 100%; }
+}
 .steps { margin: 0 0 12px; padding-left: 20px; font-size: 13px; line-height: 1.5; }
 .steps li { margin-bottom: 6px; }
 .feedhead { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 4px 0 8px; }

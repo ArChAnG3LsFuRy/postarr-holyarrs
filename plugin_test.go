@@ -575,6 +575,49 @@ func TestAutoCollections(t *testing.T) {
 	}
 }
 
+// A list of the owner's own that can't be saved is named on the page, and the
+// others are saved all the same.
+func TestSaveNamesLostLists(t *testing.T) {
+	long := strings.Repeat("映", 120) // 360 bytes
+	var many []listCfg
+	for i := 1; i <= 41; i++ {
+		many = append(many, listCfg{Name: fmt.Sprintf("List %d", i), Ref: strconv.Itoa(i)})
+	}
+	for _, c := range []struct {
+		name string
+		in   []listCfg
+		kept int
+		lost []string
+	}{
+		{"none at all", nil, 0, nil},
+		{"all well", []listCfg{{" Heist ", "https://trakt.tv/users/me/lists/heist"}, {"Xmas", "12"}}, 2, nil},
+		{"120 letters", []listCfg{{long, "12"}}, 1, nil},
+		{"121 letters", []listCfg{{long + "画", "12"}, {"Xmas", "13"}}, 1, []string{long + "画"}},
+		{"not a list", []listCfg{{"Xmas", "12"}, {"Evil", "https://example.com/x"}}, 1, []string{"Evil"}},
+		{"the same list under two names", []listCfg{{"Xmas", "12"}, {"Christmas", "mdblist:12"}}, 1, []string{"Christmas"}},
+		{"the same list twice", []listCfg{{"Xmas", "12"}, {"Xmas", "12"}}, 1, []string{"Xmas"}},
+		{"too many", many, 40, []string{"List 41"}},
+	} {
+		a := &app{st: openStore(t.TempDir()), plex: newPlex("", ""), more: newExtra("", "")}
+		js, err := json.Marshal(c.in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := a.view(context.Background(), "acsave", []string{"0.1", "0", "x" + base64.RawURLEncoding.EncodeToString(js)})
+		if got := len(a.st.autoColl().Lists); got != c.kept || v["saved"] != true {
+			t.Errorf("%s: %d lists kept, want %d; saved %v", c.name, got, c.kept, v["saved"])
+		}
+		problem, _ := v["error"].(string)
+		if (problem != "") != (len(c.lost) > 0) {
+			t.Errorf("%s: the page says %q", c.name, problem)
+		}
+		said, _, _ := strings.Cut(strings.TrimPrefix(problem, "Not saved: "), ". A name can be")
+		if want := "“" + strings.Join(c.lost, "”, “") + "”"; len(c.lost) > 0 && said != want {
+			t.Errorf("%s: the page names %s, want %s", c.name, said, want)
+		}
+	}
+}
+
 func TestImportFromPostarr(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `[{"id":1,"kind":"movie","name":"Alien","tmdb_id":348},{"id":2,"kind":"show","name":"Ahsoka","tmdb_id":114461},{"id":3,"kind":"movie","name":"Heat","tmdb_id":949},{"id":4,"kind":"movie","name":"Upload","tmdb_id":77}]`)

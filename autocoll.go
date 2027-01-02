@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Automatic collections, the way the Postarr app makes them: sets of
@@ -174,7 +175,7 @@ func cleanAutoCfg(in autoCfg) autoCfg {
 	for _, l := range in.Lists {
 		ref, ok := parseList(l.Ref)
 		name := strings.TrimSpace(l.Name)
-		if !ok || name == "" || len(name) > 120 || seen[ref] || len(out.Lists) >= 40 {
+		if !ok || name == "" || utf8.RuneCountInString(name) > 120 || seen[ref] || len(out.Lists) >= 40 {
 			continue
 		}
 		seen[ref] = true

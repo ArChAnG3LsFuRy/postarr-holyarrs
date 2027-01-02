@@ -357,9 +357,27 @@ func (a *app) view(ctx context.Context, name string, args []string) map[string]a
 		if raw, err := base64.RawURLEncoding.DecodeString(args[2][1:]); err != nil || (len(raw) > 0 && json.Unmarshal(raw, &in.Lists) != nil) {
 			return a.acView(false, "Could not read your choices.")
 		}
+		asked := in.Lists
 		in = cleanAutoCfg(in)
 		a.st.changeAutoColl(func(c *autoCfg) { c.Sets, c.Lists, c.Keep = in.Sets, in.Lists, in.Keep })
-		return a.acView(true, "")
+		kept := map[listCfg]bool{}
+		for _, l := range in.Lists {
+			kept[l] = true
+		}
+		var lost []string
+		for _, l := range asked {
+			ref, _ := parseList(l.Ref)
+			k := listCfg{Name: strings.TrimSpace(l.Name), Ref: ref}
+			if !kept[k] {
+				lost = append(lost, "“"+l.Name+"”")
+			}
+			delete(kept, k)
+		}
+		problem := ""
+		if len(lost) > 0 {
+			problem = "Not saved: " + strings.Join(lost, ", ") + ". A name can be up to 120 letters, the address must be an MDBList or Trakt list, each list once, 40 at most."
+		}
+		return a.acView(true, problem)
 
 	case "acrun":
 		if len(args) != 1 || (args[0] != "preview" && args[0] != "apply") {

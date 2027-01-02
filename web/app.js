@@ -313,7 +313,7 @@
       top.appendChild(el('p', 'note' + (!did ? '' : job.err || n.failed ? ' bad' : ' good'), (did ? 'Done at ' : 'Preview at ') + job.at + ': ' +
         n.create + (did ? ' made, ' : ' to make, ') + n.update + (did ? ' updated, ' : ' to update, ') + n['delete'] + (did ? ' deleted, ' : ' to delete, ') +
         n.same + ' already right, ' + n.skip + ' skipped' + (n.failed ? ', ' + n.failed + ' failed' : '') + (n.kept ? ', ' + n.kept + ' kept' : '') + '.' +
-        (did ? '' : ' Press Apply to Plex to do it.')));
+        (did || job.err ? '' : ' Press Apply to Plex to do it.')));
       var words = { create: did ? 'made' : 'new', update: did ? 'updated' : 'update', same: 'no change', skip: 'skipped', 'delete': did ? 'deleted' : 'delete', kept: 'kept', failed: 'failed' };
       var out = el('div', 'acrows');
       rows.forEach(function (r) {
